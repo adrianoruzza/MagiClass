@@ -20,6 +20,7 @@ import TaskDatabaseModal from './components/TaskDatabaseModal';
 import RemainingHoursModal from './components/RemainingHoursModal';
 import ClassFilterModal from './components/ClassFilterModal';
 import ProvisionalScheduleModal from './components/ProvisionalScheduleModal';
+import QuickRestoreConfirmModal, { QuickRestoreModalState } from './components/QuickRestoreConfirmModal';
 
 import { INITIAL_SCHEDULE, INITIAL_NOTES, DAYS, DAYS_SIX, TIME_SLOTS as DEFAULT_TIME_SLOTS, DEFAULT_DURATIONS, DEFAULT_SUBJECTS, INITIAL_CLASSES, LAST_BACKUP_STORAGE_KEY, APP_VERSION } from './constants';
 import { Lesson, LessonNote, DayOfWeek, SpecialDay, SpecialDayType, Recess, Subject, ClassEntity, SchoolClosure, TaskTemplate, SchoolYear, ProvisionalSchedulePeriod, LinkedSubjectGroup, RepeatMode } from './types';
@@ -37,6 +38,7 @@ import { getMatchingSubjectNames } from './utils/subjectLinks';
 import {
   performSelectiveRestore,
   performSafeCompleteBackupRecovery,
+  inspectBackupData,
   DetectedYearSummary,
   extractBackupTimestamp
 } from './utils/backupRestore';
@@ -60,7 +62,8 @@ import {
   saveQuickBackupToLocalFolder,
   getSavedBackupDirectoryStatus,
   findLatestValidBackupInSavedDirectory,
-  configureBackupDirectory
+  configureBackupDirectory,
+  isFileSystemAccessSupported
 } from './utils/deviceBackup';
 import {
   ActiveModalScreen,
@@ -664,6 +667,8 @@ const App: React.FC = () => {
     reason: 'empty_db' | 'available_folder';
   } | null>(null);
   const [isAutoRecoveringBackup, setIsAutoRecoveringBackup] = useState(false);
+  const [isQuickRestoreLoading, setIsQuickRestoreLoading] = useState(false);
+  const [quickRestoreModalState, setQuickRestoreModalState] = useState<QuickRestoreModalState | null>(null);
 
   const isHydratingFromDbRef = useRef(false);
   const isLocalDbReadyRef = useRef(false);
@@ -3112,6 +3117,137 @@ const App: React.FC = () => {
     }
   };
 
+  // Procedura unificata di ripristino completo con snapshot di sicurezza e rollback automatico
+  const applyRecoveredBackupPayload = useCallback(async (params: {
+    backupJson: any;
+    fileName: string;
+    folderName: string;
+    lastModified: number;
+    backupTimestamp?: string | null;
+    preserveLocalMissingEntries: boolean;
+    sourceTag: 'auto_recovery' | 'quick_restore';
+    skippedInvalidCount?: number;
+    precomputedRecovery?: ReturnType<typeof performSafeCompleteBackupRecovery>;
+  }): Promise<{ ok: boolean; fileName: string; folderName: string; message: string }> => {
+    const {
+      backupJson,
+      fileName,
+      folderName,
+      lastModified,
+      backupTimestamp,
+      preserveLocalMissingEntries,
+      sourceTag,
+      skippedInvalidCount = 0,
+      precomputedRecovery
+    } = params;
+
+    const previousState = getAuthState();
+    const backupSignature = `${fileName}|${lastModified}`;
+    const candidateRecovery =
+      precomputedRecovery ||
+      performSafeCompleteBackupRecovery({
+        backupJson,
+        fileName,
+        currentState: {
+          ...previousState,
+          currentDate
+        },
+        preserveLocalMissingEntries
+      });
+    const recoveredState: LocalAppState = candidateRecovery.newState;
+
+    // 1. Proteggi sempre lo stato corrente tramite snapshot pre_restore prima di qualsiasi scrittura
+    const safetySnapshot = await createLocalSnapshot(
+      previousState,
+      'pre_restore',
+      `Stato pre-ripristino da ${fileName}`
+    );
+
+    try {
+      // 2. Scrivi e verifica in IndexedDB + specchio atomico localStorage
+      const writeResult = await saveAppStateToLocalDb(recoveredState);
+      if (!writeResult.ok || !writeResult.verified) {
+        throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il ripristino.');
+      }
+
+      applyLocalAppStateToReact(recoveredState, { resetHistory: true });
+      setPersistenceStatus((prev) => ({
+        phase: 'saved',
+        revision: writeResult.revision || prev.revision,
+        lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
+        storageEngine: writeResult.storageEngine,
+        pendingWrites: 0
+      }));
+
+      const activeRecoveredYear =
+        recoveredState.schoolYears.find(
+          (y) => getLocalDateStr(currentDate) >= y.startDate && getLocalDateStr(currentDate) <= y.endDate
+        ) || recoveredState.schoolYears[recoveredState.schoolYears.length - 1];
+      if (activeRecoveredYear?.startDate) {
+        const curStr = getLocalDateStr(currentDate);
+        if (curStr < activeRecoveredYear.startDate || curStr > activeRecoveredYear.endDate) {
+          const [y, m, d] = activeRecoveredYear.startDate.split('-').map(Number);
+          if (y && m && d) {
+            setCurrentDate(new Date(y, m - 1, d, 12, 0, 0));
+          }
+        }
+      }
+
+      const extractedTimestamp =
+        backupTimestamp ||
+        extractBackupTimestamp(backupJson, fileName) ||
+        new Date(lastModified).toISOString();
+      safeSetLocalStorage(LAST_BACKUP_STORAGE_KEY, extractedTimestamp);
+      safeSetLocalStorage('magiclass_last_backup_source', sourceTag);
+      safeSetLocalStorage('magiclass_last_restored_backup_time', extractedTimestamp);
+      safeSetLocalStorage('magiclass_last_auto_recovered_backup_sig', backupSignature);
+      setLastBackupTime(extractedTimestamp);
+      setPendingBackupFolderRecovery(null);
+
+      const preservedParts: string[] = [];
+      if (candidateRecovery.stats.preservedLocalNotesCount > 0) {
+        preservedParts.push(`${candidateRecovery.stats.preservedLocalNotesCount} note locali protette`);
+      }
+      if (candidateRecovery.stats.preservedLocalTemplatesCount > 0) {
+        preservedParts.push(`${candidateRecovery.stats.preservedLocalTemplatesCount} attività locali protette`);
+      }
+      const preservedSuffix = preservedParts.length > 0 ? ` (${preservedParts.join(', ')})` : '';
+      const skippedSuffix =
+        skippedInvalidCount > 0
+          ? ` • ${skippedInvalidCount} file non validi ignorati`
+          : '';
+
+      const totalNotesAfter = recoveredState.lessonNotes.length;
+      const totalLessonsAfter = recoveredState.schedule.length;
+      const successMsg = `Backup "${fileName}" ripristinato da "${folderName}" (${totalLessonsAfter} lezioni, ${totalNotesAfter} note)${preservedSuffix}${skippedSuffix}.`;
+      showToastRef.current(successMsg, 'success', { durationMs: 8500 });
+
+      return {
+        ok: true,
+        fileName,
+        folderName,
+        message: successMsg
+      };
+    } catch (writeErr: any) {
+      if (safetySnapshot && safetySnapshot.data) {
+        const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
+        applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
+        if (rollbackRes.ok && rollbackRes.verified) {
+          setPersistenceStatus((prev) => ({
+            phase: 'saved',
+            revision: rollbackRes.revision || prev.revision,
+            lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
+            storageEngine: rollbackRes.storageEngine,
+            pendingWrites: 0
+          }));
+        }
+      }
+      const errMsg = `Errore durante il ripristino da "${fileName}": ${writeErr?.message || String(writeErr)}. Lo stato precedente è stato preservato.`;
+      showToastRef.current(errMsg, 'error', { durationMs: 8500 });
+      return { ok: false, fileName, folderName, message: errMsg };
+    }
+  }, [getAuthState, applyLocalAppStateToReact, currentDate]);
+
   const handleRecoverLatestFromConfiguredFolder = useCallback(async (opts?: {
     silentIfAlreadyUpToDate?: boolean;
     requestPermission?: boolean;
@@ -3181,8 +3317,7 @@ const App: React.FC = () => {
         },
         preserveLocalMissingEntries: true
       });
-      const recoveredState: LocalAppState = candidateRecovery.newState;
-      const candidateRichness = computeUserDataRichnessScore(recoveredState);
+      const candidateRichness = computeUserDataRichnessScore(candidateRecovery.newState);
 
       if (onlyIfRicherOrEmpty) {
         if (lastRecoveredSig === backupSignature) {
@@ -3203,103 +3338,178 @@ const App: React.FC = () => {
         }
       }
 
-      // 1. Proteggi sempre eventuali dati locali prima del ripristino tramite snapshot pre_restore
-      const safetySnapshot = await createLocalSnapshot(
-        previousState,
-        'pre_restore',
-        `Stato pre-recupero automatico da ${fileName}`
+      return await applyRecoveredBackupPayload({
+        backupJson,
+        fileName,
+        folderName,
+        lastModified,
+        backupTimestamp: discovery.backupTimestamp,
+        preserveLocalMissingEntries: true,
+        sourceTag: 'auto_recovery',
+        skippedInvalidCount: discovery.skippedInvalidFiles?.length || 0,
+        precomputedRecovery: candidateRecovery
+      });
+    } finally {
+      setIsAutoRecoveringBackup(false);
+    }
+  }, [isAutoRecoveringBackup, getAuthState, currentDate, applyRecoveredBackupPayload]);
+
+  autoRecoverLatestBackupRef.current = handleRecoverLatestFromConfiguredFolder;
+
+  // Scorciatoia barra superiore: individua e valida l'ultimo backup nella cartella configurata
+  // (senza selezionare automaticamente un file diverso se il più recente è danneggiato) e chiede conferma
+  const handleQuickRestoreClick = useCallback(async () => {
+    if (isQuickRestoreLoading || isAutoRecoveringBackup) return;
+
+    setIsQuickRestoreLoading(true);
+    try {
+      if (!isFileSystemAccessSupported()) {
+        setIsBackupModalOpen(true);
+        showToastRef.current(
+          'Questo browser non consente la lettura diretta della cartella di backup: seleziona il file JSON dalla finestra Backup.',
+          'info',
+          { durationMs: 6500 }
+        );
+        return;
+      }
+
+      let discovery = await findLatestValidBackupInSavedDirectory({
+        requestPermission: true,
+        strictNewestOnly: true
+      });
+
+      if (discovery.status === 'no_folder' || discovery.status === 'folder_unavailable') {
+        try {
+          const pickedFolder = await configureBackupDirectory();
+          if (!pickedFolder) {
+            showToastRef.current('Selezione della cartella di backup annullata.', 'info', { durationMs: 3500 });
+            return;
+          }
+          discovery = await findLatestValidBackupInSavedDirectory({
+            requestPermission: true,
+            strictNewestOnly: true
+          });
+        } catch (pickErr: any) {
+          showToastRef.current(
+            `Impossibile accedere alla cartella di backup: ${pickErr?.message || String(pickErr)}`,
+            'error',
+            { durationMs: 7000 }
+          );
+          return;
+        }
+      }
+
+      if (discovery.status === 'needs_permission') {
+        showToastRef.current(
+          discovery.message || 'Autorizzazione alla cartella di backup necessaria per leggere l\'ultimo file.',
+          'warning',
+          {
+            actionLabel: 'Autorizza cartella',
+            onAction: () => {
+              setToast(null);
+              void handleQuickRestoreClick();
+            },
+            durationMs: 9000
+          }
+        );
+        return;
+      }
+
+      if (discovery.status === 'newest_corrupted') {
+        setQuickRestoreModalState({
+          mode: 'corrupted',
+          folderName: discovery.folderName || 'cartella backup',
+          fileName: discovery.corruptedFileName || discovery.fileName || 'File sconosciuto',
+          reason: discovery.corruptedReason || 'file danneggiato o non leggibile',
+          hasOlderBackupCandidates: Boolean(discovery.hasOlderBackupCandidates)
+        });
+        return;
+      }
+
+      if (discovery.status !== 'found' || !discovery.backupJson || !discovery.fileName) {
+        showToastRef.current(
+          discovery.message || 'Nessun file di backup trovato nella cartella configurata.',
+          'warning',
+          {
+            actionLabel: 'Apri Backup',
+            onAction: () => {
+              setToast(null);
+              setIsBackupModalOpen(true);
+            },
+            durationMs: 8000
+          }
+        );
+        return;
+      }
+
+      const previousState = getAuthState();
+      const inspection = inspectBackupData(
+        discovery.backupJson,
+        previousState.schoolYears,
+        currentDate,
+        discovery.fileName
       );
 
-      try {
-        // 2. Scrivi e verifica in IndexedDB + specchio atomico localStorage
-        const writeResult = await saveAppStateToLocalDb(recoveredState);
-        if (!writeResult.ok || !writeResult.verified) {
-          throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il recupero automatico.');
-        }
+      if (!inspection.isValid || inspection.detectedYears.length === 0) {
+        setQuickRestoreModalState({
+          mode: 'corrupted',
+          folderName: discovery.folderName || 'cartella backup',
+          fileName: discovery.fileName,
+          reason: inspection.errorMessage || 'struttura del backup non valida o priva di anni scolastici',
+          hasOlderBackupCandidates: true
+        });
+        return;
+      }
 
-        applyLocalAppStateToReact(recoveredState, { resetHistory: true });
-        setPersistenceStatus((prev) => ({
-          phase: 'saved',
-          revision: writeResult.revision || prev.revision,
-          lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
-          storageEngine: writeResult.storageEngine,
-          pendingWrites: 0
-        }));
+      const totalLessons = inspection.detectedYears.reduce((sum, y) => sum + (y.lessonsCount || 0), 0);
+      const totalNotes = inspection.detectedYears.reduce((sum, y) => sum + (y.notesCount || 0), 0);
 
-        const activeRecoveredYear =
-          recoveredState.schoolYears.find(
-            (y) => getLocalDateStr(currentDate) >= y.startDate && getLocalDateStr(currentDate) <= y.endDate
-          ) || recoveredState.schoolYears[recoveredState.schoolYears.length - 1];
-        if (activeRecoveredYear?.startDate) {
-          const curStr = getLocalDateStr(currentDate);
-          if (curStr < activeRecoveredYear.startDate || curStr > activeRecoveredYear.endDate) {
-            const [y, m, d] = activeRecoveredYear.startDate.split('-').map(Number);
-            if (y && m && d) {
-              setCurrentDate(new Date(y, m - 1, d, 12, 0, 0));
-            }
-          }
-        }
+      setQuickRestoreModalState({
+        mode: 'confirm',
+        folderName: discovery.folderName || 'cartella backup',
+        fileName: discovery.fileName,
+        backupTimestamp: discovery.backupTimestamp || inspection.backupTimestamp || null,
+        lastModified: discovery.lastModified || Date.now(),
+        integrityStatus: discovery.integrityStatus || 'legacy_unverified',
+        backupJson: discovery.backupJson,
+        yearsLabels: inspection.detectedYears.map((y) => y.label),
+        lessonsCount: totalLessons,
+        notesCount: totalNotes
+      });
+    } catch (err: any) {
+      showToastRef.current(
+        `Errore durante la ricerca dell'ultimo backup: ${err?.message || String(err)}`,
+        'error',
+        { durationMs: 7500 }
+      );
+    } finally {
+      setIsQuickRestoreLoading(false);
+    }
+  }, [isQuickRestoreLoading, isAutoRecoveringBackup, getAuthState, currentDate]);
 
-        const extractedTimestamp =
-          discovery.backupTimestamp ||
-          extractBackupTimestamp(backupJson, fileName) ||
-          new Date(lastModified).toISOString();
-        safeSetLocalStorage(LAST_BACKUP_STORAGE_KEY, extractedTimestamp);
-        safeSetLocalStorage('magiclass_last_backup_source', 'auto_recovery');
-        safeSetLocalStorage('magiclass_last_restored_backup_time', extractedTimestamp);
-        safeSetLocalStorage('magiclass_last_auto_recovered_backup_sig', backupSignature);
-        setLastBackupTime(extractedTimestamp);
-        setPendingBackupFolderRecovery(null);
+  const handleConfirmQuickRestore = useCallback(async () => {
+    if (!quickRestoreModalState || quickRestoreModalState.mode !== 'confirm' || isAutoRecoveringBackup) {
+      return;
+    }
 
-        const preservedParts: string[] = [];
-        if (candidateRecovery.stats.preservedLocalNotesCount > 0) {
-          preservedParts.push(`${candidateRecovery.stats.preservedLocalNotesCount} note locali protette`);
-        }
-        if (candidateRecovery.stats.preservedLocalTemplatesCount > 0) {
-          preservedParts.push(`${candidateRecovery.stats.preservedLocalTemplatesCount} attività locali protette`);
-        }
-        const preservedSuffix = preservedParts.length > 0 ? ` (${preservedParts.join(', ')})` : '';
-        const skippedCount = discovery.skippedInvalidFiles?.length || 0;
-        const skippedSuffix =
-          skippedCount > 0
-            ? ` • ${skippedCount} file non validi ignorati`
-            : '';
-
-        const totalNotesAfter = recoveredState.lessonNotes.length;
-        const totalLessonsAfter = recoveredState.schedule.length;
-        const successMsg = `Ultimo backup "${fileName}" recuperato da "${folderName}" (${totalLessonsAfter} lezioni, ${totalNotesAfter} note)${preservedSuffix}${skippedSuffix}.`;
-        showToastRef.current(successMsg, 'success', { durationMs: 8500 });
-
-        return {
-          ok: true,
-          fileName,
-          folderName,
-          message: successMsg
-        };
-      } catch (writeErr: any) {
-        if (safetySnapshot && safetySnapshot.data) {
-          const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
-          applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
-          if (rollbackRes.ok && rollbackRes.verified) {
-            setPersistenceStatus((prev) => ({
-              phase: 'saved',
-              revision: rollbackRes.revision || prev.revision,
-              lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
-              storageEngine: rollbackRes.storageEngine,
-              pendingWrites: 0
-            }));
-          }
-        }
-        const errMsg = `Errore durante il recupero da "${fileName}": ${writeErr?.message || String(writeErr)}. Lo stato precedente è stato preservato.`;
-        showToastRef.current(errMsg, 'error', { durationMs: 8500 });
-        return { ok: false, fileName, folderName, message: errMsg };
+    setIsAutoRecoveringBackup(true);
+    try {
+      const result = await applyRecoveredBackupPayload({
+        backupJson: quickRestoreModalState.backupJson,
+        fileName: quickRestoreModalState.fileName,
+        folderName: quickRestoreModalState.folderName,
+        lastModified: quickRestoreModalState.lastModified,
+        backupTimestamp: quickRestoreModalState.backupTimestamp,
+        preserveLocalMissingEntries: false,
+        sourceTag: 'quick_restore'
+      });
+      if (result.ok) {
+        setQuickRestoreModalState(null);
       }
     } finally {
       setIsAutoRecoveringBackup(false);
     }
-  }, [isAutoRecoveringBackup, getAuthState, applyLocalAppStateToReact, currentDate]);
-
-  autoRecoverLatestBackupRef.current = handleRecoverLatestFromConfiguredFolder;
+  }, [quickRestoreModalState, isAutoRecoveringBackup, applyRecoveredBackupPayload]);
 
   const handleRollbackToSnapshot = async (snapshotId: string): Promise<boolean> => {
     const snap = await getSnapshotById(snapshotId);
@@ -3558,6 +3768,8 @@ const App: React.FC = () => {
         onToggleVotoStatus={handleToggleVotoStatus}
         onQuickBackup={() => { void handleQuickBackup(false); }}
         isQuickBackupSaving={isQuickBackupSaving}
+        onQuickRestoreLatest={() => { void handleQuickRestoreClick(); }}
+        isQuickRestoreLoading={isQuickRestoreLoading}
         persistenceStatus={persistenceStatus}
         onRetryPersistenceSave={handleRetryPersistenceSave}
         initialMobileWeekView={restoredMobileWeekView}
@@ -3651,6 +3863,13 @@ const App: React.FC = () => {
       )}
       <StartDateModal isOpen={isStartDateModalOpen} onClose={() => setIsStartDateModalOpen(false)} onBack={() => { setIsStartDateModalOpen(false); setIsSettingsMenuOpen(true); }} schoolYears={schoolYears} currentDate={currentDate} onSave={handleSaveStartDate} />
       <DayStatusModal isOpen={isDayStatusModalOpen} onClose={() => setIsDayStatusModalOpen(false)} date={selectedDayStatusDate || new Date()} currentStatus={specialDays.find(sd => sd.date === getLocalDateStr(selectedDayStatusDate || new Date()))?.type || null} onSave={handleSaveDayStatus} />
+      <QuickRestoreConfirmModal
+        state={quickRestoreModalState}
+        isRestoring={isAutoRecoveringBackup}
+        onClose={() => setQuickRestoreModalState(null)}
+        onConfirmRestore={() => { void handleConfirmQuickRestore(); }}
+        onOpenBackupManager={() => setIsBackupModalOpen(true)}
+      />
       <BackupModal 
         isOpen={isBackupModalOpen} 
         onClose={() => setIsBackupModalOpen(false)} 

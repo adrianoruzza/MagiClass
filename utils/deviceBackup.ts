@@ -48,6 +48,7 @@ export interface SavedBackupDirectoryStatus {
 export interface LatestBackupDiscoveryResult {
   status:
     | 'found'
+    | 'newest_corrupted'
     | 'needs_permission'
     | 'no_folder'
     | 'no_valid_backup'
@@ -62,6 +63,9 @@ export interface LatestBackupDiscoveryResult {
   integrityStatus?: 'verified' | 'legacy_unverified';
   schemaVersion?: string;
   skippedInvalidFiles?: string[];
+  corruptedFileName?: string;
+  corruptedReason?: string;
+  hasOlderBackupCandidates?: boolean;
   message?: string;
 }
 
@@ -464,7 +468,7 @@ export const getSavedBackupDirectoryStatus = async (): Promise<SavedBackupDirect
  * Scarta automaticamente eventuali file corrotti, incompleti o manomessi e passa al successivo più recente.
  */
 export const findLatestValidBackupInSavedDirectory = async (
-  options?: { requestPermission?: boolean; directoryHandleOverride?: FileSystemDirectoryHandle }
+  options?: { requestPermission?: boolean; directoryHandleOverride?: FileSystemDirectoryHandle; strictNewestOnly?: boolean }
 ): Promise<LatestBackupDiscoveryResult> => {
   const dirHandle = options?.directoryHandleOverride || (await getSavedDirectoryHandle());
 
@@ -580,16 +584,42 @@ export const findLatestValidBackupInSavedDirectory = async (
   });
 
   const skippedInvalidFiles: string[] = [];
+  const strictNewestOnly = Boolean(options?.strictNewestOnly);
 
-  for (const candidate of candidates) {
+  const buildCorruptedResult = (candidateName: string, reason: string): LatestBackupDiscoveryResult => ({
+    status: 'newest_corrupted',
+    folderName,
+    fileName: candidateName,
+    corruptedFileName: candidateName,
+    corruptedReason: reason,
+    hasOlderBackupCandidates: candidates.length > 1,
+    skippedInvalidFiles: [candidateName],
+    message: `Il backup più recente ("${candidateName}") nella cartella "${folderName}" risulta danneggiato o non leggibile (${reason}). Nessun dato è stato modificato.`
+  });
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    const isNewest = i === 0;
     try {
       const text = await candidate.file.text();
       if (!text || text.trim().length < 20) {
+        const reason = 'file vuoto o troncato';
+        if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
         skippedInvalidFiles.push(candidate.name);
         continue;
       }
-      const parsed = JSON.parse(text);
+      let parsed: any;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        const reason = 'formato JSON non valido o corrotto';
+        if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
+        skippedInvalidFiles.push(candidate.name);
+        continue;
+      }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        const reason = 'contenuto JSON non conforme a un backup MagiClass';
+        if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
         skippedInvalidFiles.push(candidate.name);
         continue;
       }
@@ -599,6 +629,8 @@ export const findLatestValidBackupInSavedDirectory = async (
       const majorMatch = rawSchema.match(/^(\d+)/);
       const majorNum = majorMatch ? parseInt(majorMatch[1], 10) : 1;
       if (majorNum > MAX_SUPPORTED_SCHEMA_MAJOR) {
+        const reason = `versione schema v${rawSchema} non supportata (massima supportata v${MAX_SUPPORTED_SCHEMA_MAJOR}.x)`;
+        if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
         skippedInvalidFiles.push(candidate.name);
         continue;
       }
@@ -609,6 +641,8 @@ export const findLatestValidBackupInSavedDirectory = async (
         Array.isArray(parsed.schoolYears) ||
         Array.isArray(parsed.lessonNotes);
       if (!hasValidStructure) {
+        const reason = 'struttura dati MagiClass mancante o incompleta';
+        if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
         skippedInvalidFiles.push(candidate.name);
         continue;
       }
@@ -619,6 +653,8 @@ export const findLatestValidBackupInSavedDirectory = async (
         const expected = parsed.integrityChecksum.trim().toLowerCase();
         const computed = (await computeBackupChecksum(parsed)).toLowerCase();
         if (computed !== expected) {
+          const reason = 'verifica di integrità SHA-256 fallita (file alterato o danneggiato)';
+          if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
           skippedInvalidFiles.push(candidate.name);
           continue;
         }
@@ -643,7 +679,9 @@ export const findLatestValidBackupInSavedDirectory = async (
         schemaVersion: rawSchema,
         skippedInvalidFiles
       };
-    } catch {
+    } catch (readErr: any) {
+      const reason = readErr?.message ? `errore di lettura: ${readErr.message}` : 'file non leggibile';
+      if (strictNewestOnly && isNewest) return buildCorruptedResult(candidate.name, reason);
       skippedInvalidFiles.push(candidate.name);
     }
   }
