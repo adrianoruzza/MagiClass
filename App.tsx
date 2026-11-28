@@ -34,7 +34,12 @@ import {
   reallocateLessonNotesForPeriods
 } from './utils/provisionalSchedule';
 import { getMatchingSubjectNames } from './utils/subjectLinks';
-import { performSelectiveRestore, DetectedYearSummary, extractBackupTimestamp } from './utils/backupRestore';
+import {
+  performSelectiveRestore,
+  performSafeCompleteBackupRecovery,
+  DetectedYearSummary,
+  extractBackupTimestamp
+} from './utils/backupRestore';
 import { applyLessonRepetition, isDisposizioneLesson } from './utils/repetitionUtils';
 import { findNoteIndexForLesson, normalizeNoteDate, hasMeaningfulNoteContent } from './utils/noteLookup';
 import {
@@ -45,9 +50,18 @@ import {
   flushAppStateMirrorSync,
   createLocalSnapshot,
   getSnapshotById,
-  safeSetLocalStorageItem
+  safeSetLocalStorageItem,
+  readAtomicMirrorFromLocalStorage,
+  subscribeToCrossTabStateUpdates,
+  computeUserDataRichnessScore,
+  isLikelyDefaultEmptyState
 } from './utils/localDatabase';
-import { saveQuickBackupToLocalFolder } from './utils/deviceBackup';
+import {
+  saveQuickBackupToLocalFolder,
+  getSavedBackupDirectoryStatus,
+  findLatestValidBackupInSavedDirectory,
+  configureBackupDirectory
+} from './utils/deviceBackup';
 import {
   ActiveModalScreen,
   ScrollContainerKey,
@@ -70,6 +84,34 @@ const safeSetLocalStorage = (key: string, value: string) => {
   if (!res.ok) {
     console.warn(`LocalStorage write error for ${key}`);
   }
+};
+
+const safeReadLsJson = <T,>(key: string, fallback: T): T => {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed !== undefined && parsed !== null ? (parsed as T) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const safeReadLsDate = (key: string, fallback: () => Date, atomicIso?: string): Date => {
+  if (atomicIso) {
+    const d = new Date(atomicIso);
+    if (!isNaN(d.getTime())) return d;
+  }
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const d = new Date(raw);
+      if (!isNaN(d.getTime())) return d;
+    }
+  } catch {
+    // ignore
+  }
+  return fallback();
 };
 
 const escapeHtml = (input: string): string => {
@@ -158,120 +200,149 @@ interface AppStateSnapshot {
 const App: React.FC = () => {
   const [currentDate, setCurrentDate] = useState(getSmartInitialDate());
 
-  // --- APP STATE ---
+  // --- APP STATE (lettura sicura da specchio atomico -> chiavi legacy -> valori predefiniti) ---
+  const initialAtomicDataRef = useRef<LocalAppState | null>(null);
+  if (initialAtomicDataRef.current === null) {
+    initialAtomicDataRef.current = readAtomicMirrorFromLocalStorage()?.data || null;
+  }
+  const bootAtomic = initialAtomicDataRef.current;
+
   const [schedule, setSchedule] = useState<Lesson[]>(() => {
-     const saved = localStorage.getItem('techdraw_schedule');
-     if (saved) return JSON.parse(saved);
+     if (bootAtomic?.schedule) return bootAtomic.schedule;
+     const saved = safeReadLsJson<Lesson[] | null>('techdraw_schedule', null);
+     if (saved) return saved;
      const todayMonday = getMondayDateStr(new Date());
      return INITIAL_SCHEDULE.map(l => ({ ...l, weekStart: todayMonday }));
   });
 
   const [lessonNotes, setLessonNotes] = useState<LessonNote[]>(() => {
-    const saved = localStorage.getItem('techdraw_notes');
-    return saved ? JSON.parse(saved) : INITIAL_NOTES;
+    if (bootAtomic?.lessonNotes) return bootAtomic.lessonNotes;
+    return safeReadLsJson<LessonNote[]>('techdraw_notes', INITIAL_NOTES);
   });
 
   const [specialDays, setSpecialDays] = useState<SpecialDay[]>(() => {
-    const saved = localStorage.getItem('techdraw_special_days');
-    return saved ? JSON.parse(saved) : [];
+    if (bootAtomic?.specialDays) return bootAtomic.specialDays;
+    return safeReadLsJson<SpecialDay[]>('techdraw_special_days', []);
   });
 
   const [schoolClosures, setSchoolClosures] = useState<SchoolClosure[]>(() => {
-    const saved = localStorage.getItem('techdraw_closures');
-    return saved ? JSON.parse(saved) : [];
+    if (bootAtomic?.schoolClosures) return bootAtomic.schoolClosures;
+    return safeReadLsJson<SchoolClosure[]>('techdraw_closures', []);
   });
 
   const [schoolYears, setSchoolYears] = useState<SchoolYear[]>(() => {
-    const saved = localStorage.getItem('techdraw_school_years');
-    return saved ? JSON.parse(saved) : [];
+    if (bootAtomic?.schoolYears) return bootAtomic.schoolYears;
+    return safeReadLsJson<SchoolYear[]>('techdraw_school_years', []);
   });
 
   const [timeSlots, setTimeSlots] = useState<Record<number, string>>(() => {
-    const saved = localStorage.getItem('techdraw_time_slots');
-    return saved ? JSON.parse(saved) : DEFAULT_TIME_SLOTS;
+    if (bootAtomic?.timeSlots && Object.keys(bootAtomic.timeSlots).length > 0) return bootAtomic.timeSlots;
+    return safeReadLsJson<Record<number, string>>('techdraw_time_slots', DEFAULT_TIME_SLOTS);
   });
 
   const [durations, setDurations] = useState<Record<number, number>>(() => {
-    const saved = localStorage.getItem('techdraw_durations');
-    return saved ? JSON.parse(saved) : DEFAULT_DURATIONS;
+    if (bootAtomic?.durations && Object.keys(bootAtomic.durations).length > 0) return bootAtomic.durations;
+    return safeReadLsJson<Record<number, number>>('techdraw_durations', DEFAULT_DURATIONS);
   });
 
   const [recesses, setRecesses] = useState<Recess[]>(() => {
-    const saved = localStorage.getItem('techdraw_recesses');
-    if (saved) return JSON.parse(saved);
-    return [
+    if (bootAtomic?.recesses) return bootAtomic.recesses;
+    return safeReadLsJson<Recess[]>('techdraw_recesses', [
       { id: 'r1', afterHour: 2, duration: 10 },
       { id: 'r2', afterHour: 4, duration: 10 }
-    ];
+    ]);
   });
 
   const [subjects, setSubjects] = useState<Subject[]>(() => {
-    const saved = localStorage.getItem('techdraw_subjects');
-    return saved ? JSON.parse(saved) : DEFAULT_SUBJECTS;
+    if (bootAtomic?.subjects) return bootAtomic.subjects;
+    return safeReadLsJson<Subject[]>('techdraw_subjects', DEFAULT_SUBJECTS);
   });
 
   const [classes, setClasses] = useState<ClassEntity[]>(() => {
-    const saved = localStorage.getItem('techdraw_classes');
-    return saved ? JSON.parse(saved) : INITIAL_CLASSES;
+    if (bootAtomic?.classes) return bootAtomic.classes;
+    return safeReadLsJson<ClassEntity[]>('techdraw_classes', INITIAL_CLASSES);
   });
 
   const [taskTemplates, setTaskTemplates] = useState<TaskTemplate[]>(() => {
-    const saved = localStorage.getItem('techdraw_task_templates');
-    return saved ? JSON.parse(saved) : [];
+    if (bootAtomic?.taskTemplates) return bootAtomic.taskTemplates;
+    return safeReadLsJson<TaskTemplate[]>('techdraw_task_templates', []);
   });
 
   const [provisionalPeriods, setProvisionalPeriods] = useState<ProvisionalSchedulePeriod[]>(() => {
-    const saved = localStorage.getItem('techdraw_provisional_periods');
-    return saved ? JSON.parse(saved) : [];
+    if (bootAtomic?.provisionalPeriods) return bootAtomic.provisionalPeriods;
+    return safeReadLsJson<ProvisionalSchedulePeriod[]>('techdraw_provisional_periods', []);
   });
 
   const [linkedSubjectGroups, setLinkedSubjectGroups] = useState<LinkedSubjectGroup[]>(() => {
-    const saved = localStorage.getItem('techdraw_linked_subject_groups');
-    return saved ? JSON.parse(saved) : [];
+    if (bootAtomic?.linkedSubjectGroups) return bootAtomic.linkedSubjectGroups;
+    return safeReadLsJson<LinkedSubjectGroup[]>('techdraw_linked_subject_groups', []);
   });
   
-  const [schoolStartDate, setSchoolStartDate] = useState<Date>(() => {
-    const saved = localStorage.getItem('techdraw_start_date');
-    if (saved) return new Date(saved);
-    const d = new Date();
-    if (d.getMonth() < 7) d.setFullYear(d.getFullYear() - 1);
-    d.setMonth(8); // September
-    d.setDate(11);
-    d.setHours(12, 0, 0, 0);
-    return d;
-  });
+  const [schoolStartDate, setSchoolStartDate] = useState<Date>(() =>
+    safeReadLsDate(
+      'techdraw_start_date',
+      () => {
+        const d = new Date();
+        if (d.getMonth() < 7) d.setFullYear(d.getFullYear() - 1);
+        d.setMonth(8); // September
+        d.setDate(11);
+        d.setHours(12, 0, 0, 0);
+        return d;
+      },
+      bootAtomic?.schoolStartDate
+    )
+  );
 
-  const [schoolEndDate, setSchoolEndDate] = useState<Date>(() => {
-    const saved = localStorage.getItem('techdraw_end_date');
-    if (saved) return new Date(saved);
-    const d = new Date(schoolStartDate);
-    d.setFullYear(d.getFullYear() + 1);
-    d.setMonth(5); // June
-    d.setDate(15);
-    d.setHours(12, 0, 0, 0);
-    return d;
-  });
+  const [schoolEndDate, setSchoolEndDate] = useState<Date>(() =>
+    safeReadLsDate(
+      'techdraw_end_date',
+      () => {
+        const d = new Date(schoolStartDate);
+        d.setFullYear(d.getFullYear() + 1);
+        d.setMonth(5); // June
+        d.setDate(15);
+        d.setHours(12, 0, 0, 0);
+        return d;
+      },
+      bootAtomic?.schoolEndDate
+    )
+  );
 
-  const [semesterSplitDate, setSemesterSplitDate] = useState<Date>(() => {
-    const saved = localStorage.getItem('techdraw_semester_split');
-    if (saved) return new Date(saved);
-    const d = new Date();
-    const currentMonth = new Date().getMonth();
-    const yearOffset = currentMonth > 7 ? 1 : 0;
-    d.setFullYear(new Date().getFullYear() + yearOffset);
-    d.setMonth(0); // January
-    d.setDate(31);
-    return d;
-  });
+  const [semesterSplitDate, setSemesterSplitDate] = useState<Date>(() =>
+    safeReadLsDate(
+      'techdraw_semester_split',
+      () => {
+        const d = new Date();
+        const currentMonth = new Date().getMonth();
+        const yearOffset = currentMonth > 7 ? 1 : 0;
+        d.setFullYear(new Date().getFullYear() + yearOffset);
+        d.setMonth(0); // January
+        d.setDate(31);
+        d.setHours(12, 0, 0, 0);
+        return d;
+      },
+      bootAtomic?.semesterSplitDate
+    )
+  );
 
   const [isSixDayWeek, setIsSixDayWeek] = useState<boolean>(() => {
-      const saved = localStorage.getItem('techdraw_is_six_day');
-      return saved === 'true';
+      if (bootAtomic?.isSixDayWeek !== undefined) return Boolean(bootAtomic.isSixDayWeek);
+      try {
+        return localStorage.getItem('techdraw_is_six_day') === 'true';
+      } catch {
+        return false;
+      }
   });
 
   const [maxHours, setMaxHours] = useState<number>(() => {
-      const saved = localStorage.getItem('techdraw_max_hours');
-      return saved ? parseInt(saved, 10) : 7;
+      if (bootAtomic?.maxHours && Number.isFinite(bootAtomic.maxHours)) return bootAtomic.maxHours;
+      try {
+        const saved = localStorage.getItem('techdraw_max_hours');
+        const parsed = saved ? parseInt(saved, 10) : NaN;
+        return Number.isFinite(parsed) && parsed >= 1 && parsed <= 12 ? parsed : 7;
+      } catch {
+        return 7;
+      }
   });
 
   const visibleDays = useMemo(() => isSixDayWeek ? DAYS_SIX : DAYS, [isSixDayWeek]);
@@ -588,6 +659,11 @@ const App: React.FC = () => {
     storageEngine: 'indexeddb',
     pendingWrites: 0
   });
+  const [pendingBackupFolderRecovery, setPendingBackupFolderRecovery] = useState<{
+    folderName: string;
+    reason: 'empty_db' | 'available_folder';
+  } | null>(null);
+  const [isAutoRecoveringBackup, setIsAutoRecoveringBackup] = useState(false);
 
   const isHydratingFromDbRef = useRef(false);
   const isLocalDbReadyRef = useRef(false);
@@ -596,6 +672,15 @@ const App: React.FC = () => {
   const pendingWritesCountRef = useRef<number>(0);
   const latestAppStateRef = useRef<LocalAppState | null>(null);
   const persistLocalChangesRef = useRef<(partialData: Partial<LocalAppState>) => void>(() => {});
+  const autoRecoverLatestBackupRef = useRef<(opts?: {
+    silentIfAlreadyUpToDate?: boolean;
+    requestPermission?: boolean;
+    allowPickIfNoFolder?: boolean;
+    onlyIfRicherOrEmpty?: boolean;
+  }) => Promise<{ ok: boolean; fileName?: string; folderName?: string; message: string }>>(async () => ({
+    ok: false,
+    message: 'Recupero non ancora inizializzato.'
+  }));
 
   const showToastRef = useRef(showToast);
   useEffect(() => {
@@ -776,17 +861,17 @@ const App: React.FC = () => {
       historyIndexRef.current = 0;
     }
 
-    // Rilascio immediato dopo il commit React senza finestre cieche da 300ms
-    setTimeout(() => {
+    // Rilascio della guardia storia dopo il commit React; la guardia `isHydratingFromDbRef`
+    // viene azzerata dal primo pass del persistence effect dopo `isInitialDbHydrated === true`.
+    queueMicrotask(() => {
       isNavigatingHistoryRef.current = false;
-      isHydratingFromDbRef.current = false;
-    }, 0);
+    });
   }, []);
 
   const applyRestoredUiSessionRef = useRef<(rawSession: UiSessionState, loadedData: LocalAppState) => void>(() => {});
   const isSessionRestoredRef = useRef(false);
 
-  // Inizializzazione database locale IndexedDB + recupero automatico + ripristino sessione UI
+  // Inizializzazione database locale IndexedDB + recupero automatico + verifica cartella backup + ripristino sessione UI
   useEffect(() => {
     let cancelled = false;
     const initialSnapshotState = buildCurrentLocalAppStateRef.current();
@@ -819,7 +904,13 @@ const App: React.FC = () => {
           });
         }
 
-        if (result.warningMessage) {
+        if (result.recoveredNewerMirror) {
+          showToastRef.current(
+            'Dati recenti recuperati automaticamente dallo specchio locale di sicurezza e consolidati nel database.',
+            'success',
+            { durationMs: 6500 }
+          );
+        } else if (result.warningMessage) {
           showToastRef.current(result.warningMessage, 'warning');
         }
 
@@ -837,6 +928,28 @@ const App: React.FC = () => {
             isSessionRestoredRef.current = true;
             setIsInitialDbHydrated(true);
           }
+        }
+
+        // Verifica automatica della cartella di backup già configurata in MagiClass (senza creare nuove cartelle)
+        try {
+          const folderStatus = await getSavedBackupDirectoryStatus();
+          if (!cancelled && folderStatus.hasSavedFolder && folderStatus.folderName) {
+            if (folderStatus.permissionState === 'granted') {
+              await autoRecoverLatestBackupRef.current({
+                silentIfAlreadyUpToDate: true,
+                requestPermission: false,
+                allowPickIfNoFolder: false,
+                onlyIfRicherOrEmpty: true
+              });
+            } else if (result.isFreshOrEmptyDatabase || isLikelyDefaultEmptyState(resolvedData)) {
+              setPendingBackupFolderRecovery({
+                folderName: folderStatus.folderName,
+                reason: 'empty_db'
+              });
+            }
+          }
+        } catch (folderErr) {
+          console.warn('Avviso controllo automatico cartella backup:', folderErr);
         }
       })
       .catch(async (err) => {
@@ -872,6 +985,25 @@ const App: React.FC = () => {
       cancelled = true;
     };
   }, [applyLocalAppStateToReact]);
+
+  // Sincronizzazione locale tra più schede aperte sullo stesso browser (evita sovrascritture tra tab)
+  useEffect(() => {
+    if (!isInitialDbHydrated) return;
+    return subscribeToCrossTabStateUpdates((remoteRecord) => {
+      if (!remoteRecord || !remoteRecord.data) return;
+      const remoteSnap = computeStateSnapshotFromLocalState(remoteRecord.data);
+      if (remoteSnap !== lastSavedStateSnapshotRef.current) {
+        applyLocalAppStateToReact(remoteRecord.data);
+        setPersistenceStatus((prev) => ({
+          phase: 'saved',
+          revision: Math.max(prev.revision, remoteRecord.revision || 0),
+          lastSavedAt: remoteRecord.updatedAt || new Date().toISOString(),
+          storageEngine: prev.storageEngine,
+          pendingWrites: 0
+        }));
+      }
+    });
+  }, [isInitialDbHydrated, applyLocalAppStateToReact]);
 
   // Persistenza automatica atomica su IndexedDB + copia speculare sincronizzata localStorage
   // Attiva SOLO dopo il completamento dell'idratazione iniziale dal database locale
@@ -1214,6 +1346,13 @@ const App: React.FC = () => {
         sessionPersisterRef.current.flushNow(buildCurrentUiSessionStateRef.current());
       }
     };
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushAllStateOnExit();
+      if (pendingWritesCountRef.current > 0) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         flushAllStateOnExit();
@@ -1221,12 +1360,12 @@ const App: React.FC = () => {
     };
 
     window.addEventListener('pagehide', flushAllStateOnExit);
-    window.addEventListener('beforeunload', flushAllStateOnExit);
+    window.addEventListener('beforeunload', handleBeforeUnload);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.removeEventListener('pagehide', flushAllStateOnExit);
-      window.removeEventListener('beforeunload', flushAllStateOnExit);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       sessionPersisterRef.current.cancel();
     };
@@ -1505,38 +1644,43 @@ const App: React.FC = () => {
       return filtered.join('\n').trim();
   };
 
+  // Fonte autorevole dello stato corrente per evitare sovrascritture da closure React obsolete
+  // quando più mutazioni avvengono nello stesso tick (es. propagazione + salvataggio nota in AssignmentModal).
+  const getAuthState = (): LocalAppState => latestAppStateRef.current || buildCurrentLocalAppStateRef.current();
+
   const handleSaveDayStatus = (type: SpecialDayType | null) => {
     if (!selectedDayStatusDate) return;
+    const auth = getAuthState();
     const dateStr = getLocalDateStr(selectedDayStatusDate);
     
     // Calcoliamo i nuovi giorni speciali prima della ricerca della lezione successiva
-    let newSpecialDays = specialDays.filter(sd => sd.date !== dateStr);
+    let newSpecialDays = auth.specialDays.filter(sd => sd.date !== dateStr);
     if (type) newSpecialDays.push({ date: dateStr, type });
 
     // Creiamo una copia profonda delle note per evitare problemi di stato asincrono
-    let notesToUpdate = lessonNotes.map(note => ({...note}));
+    let notesToUpdate = auth.lessonNotes.map(note => ({...note}));
     let contentMoved = false;
 
     if (type && type !== null) {
         const dayName = [null, DayOfWeek.LUN, DayOfWeek.MAR, DayOfWeek.MER, DayOfWeek.GIO, DayOfWeek.VEN, DayOfWeek.SAB][selectedDayStatusDate.getDay()];
         if (dayName) {
             const dayLessons: Lesson[] = [];
-            for (let h = 1; h <= maxHours; h++) {
-                const l = resolveLessonForDateAndSlot(dayName, h, selectedDayStatusDate);
+            for (let h = 1; h <= auth.maxHours; h++) {
+                const l = resolveLessonForDateAndSlot(dayName, h, selectedDayStatusDate, auth.schedule);
                 if (l) dayLessons.push(l);
             }
             dayLessons.sort((a, b) => a.hour - b.hour);
             
             dayLessons.forEach(sourceLesson => {
-                 const sourceNoteIndex = findTargetNoteIndex(notesToUpdate, sourceLesson.id, dateStr, sourceLesson.className, sourceLesson.subject, sourceLesson.hour, schedule, subjects, linkedSubjectGroups);
+                 const sourceNoteIndex = findTargetNoteIndex(notesToUpdate, sourceLesson.id, dateStr, sourceLesson.className, sourceLesson.subject, sourceLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
                  if (sourceNoteIndex >= 0) {
                      const note = { ...notesToUpdate[sourceNoteIndex] };
                      if (note.toCheck || note.toDo || note.misc) {
                         // Passiamo newSpecialDays e notesToUpdate alla funzione di ricerca per riflettere lo stato aggiornato
-                        const next = findNextValidLesson(dateStr, sourceLesson.className, sourceLesson.subject, schedule, newSpecialDays, notesToUpdate, visibleDays, true);
+                        const next = findNextValidLesson(dateStr, sourceLesson.className, sourceLesson.subject, auth.schedule, newSpecialDays, notesToUpdate, visibleDays, true);
                         if (next) {
                             const { lesson: targetLesson, dateStr: targetDateStr } = next;
-                            const targetNoteIndex = findTargetNoteIndex(notesToUpdate, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
+                            const targetNoteIndex = findTargetNoteIndex(notesToUpdate, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
                             
                             let targetNote: LessonNote;
                             if (targetNoteIndex >= 0) {
@@ -1648,9 +1792,10 @@ const App: React.FC = () => {
 
   const handleAddLesson = (className: string, subject: string, room: string, repeatMode?: RepeatMode) => {
     if (addLessonSlot && activeSchoolYear) {
+      const auth = getAuthState();
       const targetDateStr = addLessonSlot.dateStr || getLocalDateStr(currentDate);
       const mondayDateStr = getMondayFromDateStr(targetDateStr);
-      const isProvisional = isWeekInProvisionalPeriod(mondayDateStr, provisionalPeriods, isSixDayWeek) || isDateInProvisionalPeriod(targetDateStr, provisionalPeriods);
+      const isProvisional = isWeekInProvisionalPeriod(mondayDateStr, auth.provisionalPeriods, auth.isSixDayWeek) || isDateInProvisionalPeriod(targetDateStr, auth.provisionalPeriods);
       const isDisposiz = isDisposizioneLesson({ className } as Lesson);
 
       if (isProvisional) {
@@ -1666,12 +1811,12 @@ const App: React.FC = () => {
           isProvisional: true,
           ...(isDisposiz ? { repeatMode: repeatMode || 'none' } : {})
         };
-        const cleanSchedule = schedule.filter(l => 
-          !(l.isProvisional && l.weekStart === mondayDateStr && (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === schoolYears[0]?.id)) && l.day === addLessonSlot.day && l.hour === addLessonSlot.hour)
+        const cleanSchedule = auth.schedule.filter(l => 
+          !(l.isProvisional && l.weekStart === mondayDateStr && (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === auth.schoolYears[0]?.id)) && l.day === addLessonSlot.day && l.hour === addLessonSlot.hour)
         );
         let newSchedule = [...cleanSchedule, newLesson];
         if (isDisposiz && (repeatMode === 'weekly' || repeatMode === 'biweekly')) {
-          const res = applyLessonRepetition(newLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, specialDays, schoolClosures);
+          const res = applyLessonRepetition(newLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, auth.specialDays, auth.schoolClosures);
           newSchedule = res.updatedSchedule;
         }
         setSchedule(newSchedule);
@@ -1693,10 +1838,10 @@ const App: React.FC = () => {
             repeatMode: repeatMode || 'none',
           } : {})
         };
-        const cleanSchedule = schedule.filter(l => 
+        const cleanSchedule = auth.schedule.filter(l => 
           !(
             !l.isProvisional &&
-            (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === schoolYears[0]?.id)) &&
+            (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === auth.schoolYears[0]?.id)) &&
             l.day === addLessonSlot.day &&
             l.hour === addLessonSlot.hour &&
             (!l.weekStart || l.weekStart === mondayDateStr)
@@ -1704,7 +1849,7 @@ const App: React.FC = () => {
         );
         let newSchedule = [...cleanSchedule, newLesson];
         if (isDisposiz && (repeatMode === 'weekly' || repeatMode === 'biweekly')) {
-          const res = applyLessonRepetition(newLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, specialDays, schoolClosures);
+          const res = applyLessonRepetition(newLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, auth.specialDays, auth.schoolClosures);
           newSchedule = res.updatedSchedule;
         }
         setSchedule(newSchedule);
@@ -1716,10 +1861,11 @@ const App: React.FC = () => {
   };
 
   const handleDeleteLesson = (id: string, dateStrOverride?: string) => {
+    const auth = getAuthState();
     const targetDateStr = dateStrOverride || selectedLesson?.dateStr || getLocalDateStr(currentDate);
     const mondayDateStr = getMondayFromDateStr(targetDateStr);
-    const isProvisional = isWeekInProvisionalPeriod(mondayDateStr, provisionalPeriods, isSixDayWeek) || isDateInProvisionalPeriod(targetDateStr, provisionalPeriods);
-    const existingLesson = schedule.find(l => l.id === id);
+    const isProvisional = isWeekInProvisionalPeriod(mondayDateStr, auth.provisionalPeriods, auth.isSixDayWeek) || isDateInProvisionalPeriod(targetDateStr, auth.provisionalPeriods);
+    const existingLesson = auth.schedule.find(l => l.id === id);
 
     if (isProvisional && existingLesson && activeSchoolYear) {
       const tombstone: Lesson = {
@@ -1737,29 +1883,26 @@ const App: React.FC = () => {
 
       const isProvForThisWeek = existingLesson.isProvisional && existingLesson.weekStart === mondayDateStr;
 
-      const cleanSchedule = schedule.filter(l => {
-        // Only remove existing provisional lesson for this exact week if deleting it directly
+      const cleanSchedule = auth.schedule.filter(l => {
         if (isProvForThisWeek && l.id === id) return false;
-        // Remove any duplicate tombstone or prov lesson for this slot in this provisional week
-        if (l.isProvisional && l.weekStart === mondayDateStr && (l.schoolYearId === tombstone.schoolYearId || (!l.schoolYearId && tombstone.schoolYearId === schoolYears[0]?.id)) && l.day === tombstone.day && l.hour === tombstone.hour) {
+        if (l.isProvisional && l.weekStart === mondayDateStr && (l.schoolYearId === tombstone.schoolYearId || (!l.schoolYearId && tombstone.schoolYearId === auth.schoolYears[0]?.id)) && l.day === tombstone.day && l.hour === tombstone.hour) {
           return false;
         }
-        // Base definitive lessons must NOT be removed from schedule!
         return true;
       });
       const newSchedule = [...cleanSchedule, tombstone];
       setSchedule(newSchedule);
       persistLocalChanges({ schedule: newSchedule });
     } else {
-      // Non-provisional: delete definitive lesson ONLY!
-      const newSchedule = schedule.filter(l => !(l.id === id && !l.isProvisional));
+      const newSchedule = auth.schedule.filter(l => !(l.id === id && !l.isProvisional));
       setSchedule(newSchedule);
       persistLocalChanges({ schedule: newSchedule });
     }
   };
 
   const handleSwapLessons = (sourceLessonId: string, targetDay: DayOfWeek, targetHour: number, sourceDateStr?: string, targetDateStr?: string) => {
-      const sourceLesson = schedule.find(l => l.id === sourceLessonId);
+      const auth = getAuthState();
+      const sourceLesson = auth.schedule.find(l => l.id === sourceLessonId);
       if (!sourceLesson || !activeSchoolYear) return;
 
       const effectiveSourceDateStr = sourceDateStr || targetDateStr || getLocalDateStr(currentDate);
@@ -1774,23 +1917,22 @@ const App: React.FC = () => {
 
       const isProvisional = Boolean(
         sourceLesson.isProvisional ||
-        isWeekInProvisionalPeriod(mondayDateStr, provisionalPeriods, isSixDayWeek) ||
-        isWeekInProvisionalPeriod(targetMondayDateStr, provisionalPeriods, isSixDayWeek) ||
-        isDateInProvisionalPeriod(effectiveSourceDateStr, provisionalPeriods) ||
-        isDateInProvisionalPeriod(effectiveTargetDateStr, provisionalPeriods)
+        isWeekInProvisionalPeriod(mondayDateStr, auth.provisionalPeriods, auth.isSixDayWeek) ||
+        isWeekInProvisionalPeriod(targetMondayDateStr, auth.provisionalPeriods, auth.isSixDayWeek) ||
+        isDateInProvisionalPeriod(effectiveSourceDateStr, auth.provisionalPeriods) ||
+        isDateInProvisionalPeriod(effectiveTargetDateStr, auth.provisionalPeriods)
       );
 
       if (isProvisional) {
         const [ty, tm, td] = effectiveTargetDateStr.split('-').map(Number);
         const targetDate = new Date(ty, tm - 1, td, 12, 0, 0);
-        const targetLesson = resolveLessonForDateAndSlot(targetDay, targetHour, targetDate);
+        const targetLesson = resolveLessonForDateAndSlot(targetDay, targetHour, targetDate, auth.schedule);
 
-        // Filtra lezioni provvisorie per la settimana considerata
-        let newSchedule = schedule.filter(l => {
+        let newSchedule = auth.schedule.filter(l => {
           if (
             l.isProvisional &&
             l.weekStart === mondayDateStr &&
-            (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === schoolYears[0]?.id))
+            (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === auth.schoolYears[0]?.id))
           ) {
             if ((l.day === sourceLesson.day && l.hour === sourceLesson.hour) || (l.day === targetDay && l.hour === targetHour)) {
               return false;
@@ -1802,7 +1944,6 @@ const App: React.FC = () => {
           return true;
         });
 
-        // Nuova istanza della lezione spostata nello slot di arrivo
         const newTargetProvId = crypto.randomUUID();
         const newTargetProv: Lesson = {
           id: newTargetProvId,
@@ -1835,7 +1976,6 @@ const App: React.FC = () => {
           };
           newSchedule.push(newSourceProv);
         } else {
-          // Nessuna lezione target: lo slot sorgente viene liberato
           newSchedule.push({
             id: crypto.randomUUID(),
             day: sourceLesson.day,
@@ -1850,8 +1990,7 @@ const App: React.FC = () => {
           });
         }
 
-        // Trasferimento note e compiti (FARE, CONTROLLARE, VARIE e stati) strettamente per lezione/ora
-        let newNotes = lessonNotes.map(note => {
+        let newNotes = auth.lessonNotes.map(note => {
           if (note.lessonId === sourceLessonId && note.date === effectiveSourceDateStr) {
             return {
               ...note,
@@ -1885,15 +2024,15 @@ const App: React.FC = () => {
           setSelectedLesson({ lesson: newTargetProv, dateStr: effectiveTargetDateStr });
         }
       } else {
-        const targetLesson = schedule.find(
+        const targetLesson = auth.schedule.find(
           l => !l.isProvisional &&
                !l.isDeleted &&
-               (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === schoolYears[0]?.id)) &&
+               (l.schoolYearId === activeSchoolYear.id || (!l.schoolYearId && activeSchoolYear.id === auth.schoolYears[0]?.id)) &&
                l.day === targetDay &&
                l.hour === targetHour
         );
 
-        let newSchedule = schedule.filter(l => l.id !== sourceLessonId);
+        let newSchedule = auth.schedule.filter(l => l.id !== sourceLessonId);
         if (targetLesson) {
           newSchedule = newSchedule.filter(l => l.id !== targetLesson.id);
           newSchedule.push({
@@ -1908,7 +2047,7 @@ const App: React.FC = () => {
           hour: targetHour
         });
 
-        const newNotes = lessonNotes.map(note => {
+        const newNotes = auth.lessonNotes.map(note => {
           if (note.lessonId === sourceLessonId && note.date === effectiveSourceDateStr) {
             return {
               ...note,
@@ -1944,18 +2083,19 @@ const App: React.FC = () => {
   };
 
   const handleEditLesson = (lessonId: string, className: string, subject: string, room: string, dateStrOverride?: string, repeatMode?: RepeatMode) => {
+    const auth = getAuthState();
     const targetDateStr = dateStrOverride || selectedLesson?.dateStr || getLocalDateStr(currentDate);
     const mondayDateStr = getMondayFromDateStr(targetDateStr);
-    const isProvisional = isWeekInProvisionalPeriod(mondayDateStr, provisionalPeriods, isSixDayWeek) || isDateInProvisionalPeriod(targetDateStr, provisionalPeriods);
-    const existingLesson = schedule.find(l => l.id === lessonId);
+    const isProvisional = isWeekInProvisionalPeriod(mondayDateStr, auth.provisionalPeriods, auth.isSixDayWeek) || isDateInProvisionalPeriod(targetDateStr, auth.provisionalPeriods);
+    const existingLesson = auth.schedule.find(l => l.id === lessonId);
     const isDisposiz = className === 'A DISPOSIZIONE';
 
     if (isProvisional && existingLesson) {
       if (existingLesson.isProvisional && existingLesson.weekStart === mondayDateStr) {
-        let newSchedule = schedule.map(l => l.id === lessonId ? { ...l, className, subject, room, isDeleted: false, ...(isDisposiz && repeatMode ? { repeatMode } : {}) } : l);
+        let newSchedule = auth.schedule.map(l => l.id === lessonId ? { ...l, className, subject, room, isDeleted: false, ...(isDisposiz && repeatMode ? { repeatMode } : {}) } : l);
         let updatedLesson: Lesson = { ...existingLesson, className, subject, room, isDeleted: false, ...(isDisposiz && repeatMode ? { repeatMode } : {}) };
         if (isDisposiz && repeatMode && activeSchoolYear) {
-          const res = applyLessonRepetition(updatedLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, specialDays, schoolClosures);
+          const res = applyLessonRepetition(updatedLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, auth.specialDays, auth.schoolClosures);
           newSchedule = res.updatedSchedule;
           updatedLesson = res.updatedLesson;
         }
@@ -1979,19 +2119,19 @@ const App: React.FC = () => {
           isDeleted: false,
           ...(isDisposiz ? { repeatMode: repeatMode || 'none' } : {})
         };
-        const cleanSchedule = schedule.filter(l => 
-          !(l.isProvisional && l.weekStart === mondayDateStr && (l.schoolYearId === provLesson.schoolYearId || (!l.schoolYearId && provLesson.schoolYearId === schoolYears[0]?.id)) && l.day === provLesson.day && l.hour === provLesson.hour)
+        const cleanSchedule = auth.schedule.filter(l => 
+          !(l.isProvisional && l.weekStart === mondayDateStr && (l.schoolYearId === provLesson.schoolYearId || (!l.schoolYearId && provLesson.schoolYearId === auth.schoolYears[0]?.id)) && l.day === provLesson.day && l.hour === provLesson.hour)
         );
         let newSchedule = [...cleanSchedule, provLesson];
         if (isDisposiz && repeatMode && activeSchoolYear) {
-          const res = applyLessonRepetition(provLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, specialDays, schoolClosures);
+          const res = applyLessonRepetition(provLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, auth.specialDays, auth.schoolClosures);
           newSchedule = res.updatedSchedule;
           provLesson = res.updatedLesson;
         }
 
-        let newNotes = lessonNotes;
+        let newNotes = auth.lessonNotes;
         if (targetDateStr) {
-          newNotes = lessonNotes.map(n => {
+          newNotes = auth.lessonNotes.map(n => {
             if (n.lessonId === lessonId && n.date === targetDateStr) {
               return { ...n, lessonId: provLessonId, hour: provLesson.hour, className, subject };
             }
@@ -2001,15 +2141,14 @@ const App: React.FC = () => {
         }
 
         setSchedule(newSchedule);
-        persistLocalChanges({ schedule: newSchedule, ...(newNotes !== lessonNotes ? { lessonNotes: newNotes } : {}) });
+        persistLocalChanges({ schedule: newSchedule, ...(newNotes !== auth.lessonNotes ? { lessonNotes: newNotes } : {}) });
         if (selectedLesson) {
           setSelectedLesson({ ...selectedLesson, lesson: provLesson, dateStr: targetDateStr });
         }
       }
     } else {
-      // Non-provisional week: strictly update ONLY the definitive lesson (!l.isProvisional)
       let updatedTargetLesson: Lesson | undefined;
-      let newSchedule = schedule.map(l => {
+      let newSchedule = auth.schedule.map(l => {
         if (!l.isProvisional && l.id === lessonId) {
           const updated: Lesson = { 
             ...l, 
@@ -2025,7 +2164,7 @@ const App: React.FC = () => {
       });
 
       if (isDisposiz && repeatMode && updatedTargetLesson && activeSchoolYear) {
-        const res = applyLessonRepetition(updatedTargetLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, specialDays, schoolClosures);
+        const res = applyLessonRepetition(updatedTargetLesson, targetDateStr, repeatMode, newSchedule, activeSchoolYear, auth.specialDays, auth.schoolClosures);
         newSchedule = res.updatedSchedule;
         updatedTargetLesson = res.updatedLesson;
       }
@@ -2040,14 +2179,15 @@ const App: React.FC = () => {
 
   const handleUpdateLessonRepeatMode = (lesson: Lesson, mode: RepeatMode, dateStr: string) => {
     if (!activeSchoolYear) return;
+    const auth = getAuthState();
     const { updatedSchedule, updatedLesson } = applyLessonRepetition(
       lesson,
       dateStr,
       mode,
-      schedule,
+      auth.schedule,
       activeSchoolYear,
-      specialDays,
-      schoolClosures
+      auth.specialDays,
+      auth.schoolClosures
     );
     setSchedule(updatedSchedule);
     if (selectedLesson && selectedLesson.lesson.id === lesson.id) {
@@ -2065,7 +2205,8 @@ const App: React.FC = () => {
   };
 
   const handleSaveNote = (note: LessonNote) => {
-    const lesson = schedule.find(l => l.id === note.lessonId);
+    const auth = getAuthState();
+    const lesson = auth.schedule.find(l => l.id === note.lessonId);
     const normalizedDate = normalizeNoteDate(note.date);
     const enrichedNote: LessonNote = {
       ...note,
@@ -2075,17 +2216,17 @@ const App: React.FC = () => {
       subject: note.subject || lesson?.subject || ''
     };
     const existingIndex = findTargetNoteIndex(
-      lessonNotes,
+      auth.lessonNotes,
       enrichedNote.lessonId,
       enrichedNote.date,
       enrichedNote.className,
       enrichedNote.subject,
       enrichedNote.hour,
-      schedule,
-      subjects,
-      linkedSubjectGroups
+      auth.schedule,
+      auth.subjects,
+      auth.linkedSubjectGroups
     );
-    let newNotes = [...lessonNotes];
+    let newNotes = [...auth.lessonNotes];
     if (existingIndex >= 0) {
       newNotes[existingIndex] = enrichedNote;
       newNotes = newNotes.filter((n, idx) => {
@@ -2106,9 +2247,10 @@ const App: React.FC = () => {
   };
 
   const handleUpdateNoteStatus = (lessonId: string, dateStr: string, field: 'toCheck' | 'toDo' | 'misc', text: string, newStatus: 'done' | 'not_done' | 'pending' | 'none') => {
-      let newNotes = [...lessonNotes];
-      const sourceLesson = schedule.find(l => l.id === lessonId);
-      const existingNoteIndex = findTargetNoteIndex(newNotes, lessonId, dateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
+      const auth = getAuthState();
+      let newNotes = [...auth.lessonNotes];
+      const sourceLesson = auth.schedule.find(l => l.id === lessonId);
+      const existingNoteIndex = findTargetNoteIndex(newNotes, lessonId, dateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
       if (existingNoteIndex === -1) return;
       const currentNote = { ...newNotes[existingNoteIndex] };
       const lines = (currentNote[field] || '').split('\n');
@@ -2133,10 +2275,10 @@ const App: React.FC = () => {
       newNotes[existingNoteIndex] = currentNote;
 
       if (sourceClassName) {
-          const next = findNextValidLesson(dateStr, sourceClassName, sourceSubject, schedule, specialDays, newNotes, visibleDays, true);
+          const next = findNextValidLesson(dateStr, sourceClassName, sourceSubject, auth.schedule, auth.specialDays, newNotes, visibleDays, true);
           if (next) {
               const { lesson: targetLesson, dateStr: targetDateStr } = next;
-              const targetNoteIndex = findTargetNoteIndex(newNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
+              const targetNoteIndex = findTargetNoteIndex(newNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
               let targetNote = targetNoteIndex >= 0 ? { ...newNotes[targetNoteIndex] } : { lessonId: targetLesson.id, date: targetDateStr, hour: targetLesson.hour, toCheck: '', checkStatus: 'pending', toDo: '', doStatus: 'pending', misc: '', miscStatus: 'pending', type: 'lesson' } as LessonNote;
               
               targetNote.lessonId = targetLesson.id;
@@ -2180,9 +2322,10 @@ const App: React.FC = () => {
   };
 
   const handleToggleREStatus = (lessonId: string, dateStr: string) => {
-      let newNotes = [...lessonNotes];
-      const lesson = schedule.find(s => s.id === lessonId);
-      const index = findTargetNoteIndex(newNotes, lessonId, dateStr, lesson?.className, lesson?.subject, lesson?.hour, schedule, subjects, linkedSubjectGroups);
+      const auth = getAuthState();
+      let newNotes = [...auth.lessonNotes];
+      const lesson = auth.schedule.find(s => s.id === lessonId);
+      const index = findTargetNoteIndex(newNotes, lessonId, dateStr, lesson?.className, lesson?.subject, lesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
       if (index >= 0) {
           newNotes[index] = { ...newNotes[index], reSynced: !newNotes[index].reSynced };
       } else {
@@ -2206,9 +2349,10 @@ const App: React.FC = () => {
   };
 
   const handleToggleVotoStatus = (lessonId: string, dateStr: string) => {
-    let newNotes = [...lessonNotes];
-    const lesson = schedule.find(s => s.id === lessonId);
-    const index = findTargetNoteIndex(newNotes, lessonId, dateStr, lesson?.className, lesson?.subject, lesson?.hour, schedule, subjects, linkedSubjectGroups);
+    const auth = getAuthState();
+    let newNotes = [...auth.lessonNotes];
+    const lesson = auth.schedule.find(s => s.id === lessonId);
+    const index = findTargetNoteIndex(newNotes, lessonId, dateStr, lesson?.className, lesson?.subject, lesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
     if (index >= 0) {
       newNotes[index] = { ...newNotes[index], votoSynced: !newNotes[index].votoSynced };
     } else {
@@ -2232,23 +2376,24 @@ const App: React.FC = () => {
   };
 
   const handleMoveNoteItem = (lessonId: string, dateStr: string, field: 'toCheck' | 'toDo' | 'misc', text: string) => {
-      const sourceLesson = schedule.find(l => l.id === lessonId);
-      const sourceNoteIndex = findTargetNoteIndex(lessonNotes, lessonId, dateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
-      const sourceNote = sourceNoteIndex >= 0 ? lessonNotes[sourceNoteIndex] : undefined;
+      const auth = getAuthState();
+      const sourceLesson = auth.schedule.find(l => l.id === lessonId);
+      const sourceNoteIndex = findTargetNoteIndex(auth.lessonNotes, lessonId, dateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+      const sourceNote = sourceNoteIndex >= 0 ? auth.lessonNotes[sourceNoteIndex] : undefined;
       const className = sourceLesson?.className || sourceNote?.className;
       const subject = sourceLesson?.subject || sourceNote?.subject || '';
       if (!className) return;
 
-      const next = findNextValidLesson(dateStr, className, subject, schedule, specialDays, lessonNotes, visibleDays, true);
+      const next = findNextValidLesson(dateStr, className, subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
       if (next) {
           const { lesson: targetLesson, dateStr: targetDateStr } = next;
-          let newNotes = [...lessonNotes];
+          let newNotes = [...auth.lessonNotes];
           if (sourceNoteIndex !== -1) {
               const updatedSource = { ...newNotes[sourceNoteIndex] };
               updatedSource[field] = removeText(updatedSource[field], text);
               newNotes[sourceNoteIndex] = updatedSource;
           }
-          const targetNoteIndex = findTargetNoteIndex(newNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
+          const targetNoteIndex = findTargetNoteIndex(newNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
           if (targetNoteIndex >= 0) {
               const targetNote = { ...newNotes[targetNoteIndex] };
               targetNote.lessonId = targetLesson.id;
@@ -2274,18 +2419,19 @@ const App: React.FC = () => {
   };
 
   const handlePropagateContent = (sourceLessonId: string, sourceDateStr: string, field: 'toCheck' | 'toDo' | 'misc', content: string) => {
-      const sourceLesson = schedule.find(l => l.id === sourceLessonId);
-      const sourceNoteIdx = findTargetNoteIndex(lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
-      const sourceNote = sourceNoteIdx >= 0 ? lessonNotes[sourceNoteIdx] : undefined;
+      const auth = getAuthState();
+      const sourceLesson = auth.schedule.find(l => l.id === sourceLessonId);
+      const sourceNoteIdx = findTargetNoteIndex(auth.lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+      const sourceNote = sourceNoteIdx >= 0 ? auth.lessonNotes[sourceNoteIdx] : undefined;
       const className = sourceLesson?.className || sourceNote?.className;
       const subject = sourceLesson?.subject || sourceNote?.subject || '';
       if (!className) return;
 
-      const next = findNextValidLesson(sourceDateStr, className, subject, schedule, specialDays, lessonNotes, visibleDays, true);
+      const next = findNextValidLesson(sourceDateStr, className, subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
       if (next) {
           const { lesson: targetLesson, dateStr: targetDateStr } = next;
-          const existingNoteIndex = findTargetNoteIndex(lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
-          let newNotes = [...lessonNotes];
+          const existingNoteIndex = findTargetNoteIndex(auth.lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+          let newNotes = [...auth.lessonNotes];
           if (existingNoteIndex >= 0) {
               const updatedNote = { ...newNotes[existingNoteIndex] };
               updatedNote.lessonId = targetLesson.id;
@@ -2303,18 +2449,19 @@ const App: React.FC = () => {
   };
   
   const handleMoveAllLessonContent = (sourceLessonId: string, sourceDateStr: string, content: { toCheck: string, toDo: string, misc: string }): boolean => {
-      const sourceLesson = schedule.find(l => l.id === sourceLessonId);
-      const sourceNoteIdx = findTargetNoteIndex(lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
-      const sourceNote = sourceNoteIdx >= 0 ? lessonNotes[sourceNoteIdx] : undefined;
+      const auth = getAuthState();
+      const sourceLesson = auth.schedule.find(l => l.id === sourceLessonId);
+      const sourceNoteIdx = findTargetNoteIndex(auth.lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+      const sourceNote = sourceNoteIdx >= 0 ? auth.lessonNotes[sourceNoteIdx] : undefined;
       const className = sourceLesson?.className || sourceNote?.className;
       const subject = sourceLesson?.subject || sourceNote?.subject || '';
       if (!className) return false;
 
-      const next = findNextValidLesson(sourceDateStr, className, subject, schedule, specialDays, lessonNotes, visibleDays, true);
+      const next = findNextValidLesson(sourceDateStr, className, subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
       if (next) {
           const { lesson: targetLesson, dateStr: targetDateStr } = next;
-          const existingNoteIndex = findTargetNoteIndex(lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
-          let newNotes = [...lessonNotes];
+          const existingNoteIndex = findTargetNoteIndex(auth.lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+          let newNotes = [...auth.lessonNotes];
           if (existingNoteIndex >= 0) {
               const note = { ...newNotes[existingNoteIndex] };
               note.lessonId = targetLesson.id;
@@ -2336,19 +2483,20 @@ const App: React.FC = () => {
   };
 
   const handleRestoreContentFromNext = (sourceLessonId: string, sourceDateStr: string, content: { toCheck: string, toDo: string, misc: string }): void => {
-      const sourceLesson = schedule.find(l => l.id === sourceLessonId);
-      const sourceNoteIdx = findTargetNoteIndex(lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
-      const sourceNote = sourceNoteIdx >= 0 ? lessonNotes[sourceNoteIdx] : undefined;
+      const auth = getAuthState();
+      const sourceLesson = auth.schedule.find(l => l.id === sourceLessonId);
+      const sourceNoteIdx = findTargetNoteIndex(auth.lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+      const sourceNote = sourceNoteIdx >= 0 ? auth.lessonNotes[sourceNoteIdx] : undefined;
       const className = sourceLesson?.className || sourceNote?.className;
       const subject = sourceLesson?.subject || sourceNote?.subject || '';
       if (!className) return;
 
-      const next = findNextValidLesson(sourceDateStr, className, subject, schedule, specialDays, lessonNotes, visibleDays, true);
+      const next = findNextValidLesson(sourceDateStr, className, subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
       if (next) {
           const { lesson: targetLesson, dateStr: targetDateStr } = next;
-          const existingNoteIndex = findTargetNoteIndex(lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
+          const existingNoteIndex = findTargetNoteIndex(auth.lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
           if (existingNoteIndex >= 0) {
-              let newNotes = [...lessonNotes];
+              let newNotes = [...auth.lessonNotes];
               const note = { ...newNotes[existingNoteIndex] };
               if (content.toCheck) note.toCheck = removeText(note.toCheck, content.toCheck);
               if (content.toDo) note.toDo = removeText(note.toDo, content.toDo);
@@ -2360,18 +2508,19 @@ const App: React.FC = () => {
   };
 
   const handleMoveToNextDay = (sourceLessonId: string, sourceDateStr: string, field: 'toCheck' | 'toDo' | 'misc', content: string) => {
-      const sourceLesson = schedule.find(l => l.id === sourceLessonId);
-      const sourceNoteIdx = findTargetNoteIndex(lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
-      const sourceNote = sourceNoteIdx >= 0 ? lessonNotes[sourceNoteIdx] : undefined;
+      const auth = getAuthState();
+      const sourceLesson = auth.schedule.find(l => l.id === sourceLessonId);
+      const sourceNoteIdx = findTargetNoteIndex(auth.lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+      const sourceNote = sourceNoteIdx >= 0 ? auth.lessonNotes[sourceNoteIdx] : undefined;
       const className = sourceLesson?.className || sourceNote?.className;
       const subject = sourceLesson?.subject || sourceNote?.subject || '';
       if (!className) return false;
 
-      const next = findNextValidLesson(sourceDateStr, className, subject, schedule, specialDays, lessonNotes, visibleDays, true);
+      const next = findNextValidLesson(sourceDateStr, className, subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
       if (next) {
           const { lesson: targetLesson, dateStr: targetDateStr } = next;
-          const existingNoteIndex = findTargetNoteIndex(lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
-          let newNotes = [...lessonNotes];
+          const existingNoteIndex = findTargetNoteIndex(auth.lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+          let newNotes = [...auth.lessonNotes];
           if (existingNoteIndex >= 0) {
               const note = { ...newNotes[existingNoteIndex] };
               note.lessonId = targetLesson.id;
@@ -2394,19 +2543,20 @@ const App: React.FC = () => {
   };
 
   const handleRemovePropagated = (sourceLessonId: string, sourceDateStr: string, content: string) => {
-    const sourceLesson = schedule.find(l => l.id === sourceLessonId);
-    const sourceNoteIdx = findTargetNoteIndex(lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, schedule, subjects, linkedSubjectGroups);
-    const sourceNote = sourceNoteIdx >= 0 ? lessonNotes[sourceNoteIdx] : undefined;
+    const auth = getAuthState();
+    const sourceLesson = auth.schedule.find(l => l.id === sourceLessonId);
+    const sourceNoteIdx = findTargetNoteIndex(auth.lessonNotes, sourceLessonId, sourceDateStr, sourceLesson?.className, sourceLesson?.subject, sourceLesson?.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
+    const sourceNote = sourceNoteIdx >= 0 ? auth.lessonNotes[sourceNoteIdx] : undefined;
     const className = sourceLesson?.className || sourceNote?.className;
     const subject = sourceLesson?.subject || sourceNote?.subject || '';
     if (!className) return;
 
-    const next = findNextValidLesson(sourceDateStr, className, subject, schedule, specialDays, lessonNotes, visibleDays, true);
+    const next = findNextValidLesson(sourceDateStr, className, subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
     if (next) {
         const { lesson: targetLesson, dateStr: targetDateStr } = next;
-        const existingNoteIndex = findTargetNoteIndex(lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
+        const existingNoteIndex = findTargetNoteIndex(auth.lessonNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
         if (existingNoteIndex === -1) return;
-        let newNotes = [...lessonNotes];
+        let newNotes = [...auth.lessonNotes];
         const note = { ...newNotes[existingNoteIndex] };
         note.toCheck = removeText(note.toCheck, content);
         note.toDo = removeText(note.toDo, content);
@@ -2419,12 +2569,13 @@ const App: React.FC = () => {
   const handleCopyPreviousWeek = () => { 
     if (confirm("Vuoi ripristinare l'orario predefinito per questo anno scolastico?")) { 
         if (!activeSchoolYear) return;
+        const auth = getAuthState();
         const resetScheduleForYear = INITIAL_SCHEDULE.map(l => ({ 
             ...l, 
             id: crypto.randomUUID(), 
             schoolYearId: activeSchoolYear.id 
         }));
-        const otherYearsSchedule = schedule.filter(l => l.schoolYearId !== activeSchoolYear.id);
+        const otherYearsSchedule = auth.schedule.filter(l => l.schoolYearId !== activeSchoolYear.id);
         const newSchedule = [...otherYearsSchedule, ...resetScheduleForYear];
         setSchedule(newSchedule); 
         persistLocalChanges({ schedule: newSchedule }); 
@@ -2432,6 +2583,7 @@ const App: React.FC = () => {
   };
   
   const handleSaveStartDate = (newYears: SchoolYear[]) => {
+    const auth = getAuthState();
     setSchoolYears(newYears);
     
     // Update active settings for current date
@@ -2447,7 +2599,7 @@ const App: React.FC = () => {
     }
 
     // Rigenera specialDays di tipo SCHOOL_CLOSED basandosi su TUTTE le chiusure di TUTTI gli anni
-    let updatedSpecialDays = specialDays.filter(sd => sd.type !== 'SCHOOL_CLOSED');
+    let updatedSpecialDays = auth.specialDays.filter(sd => sd.type !== 'SCHOOL_CLOSED');
     newYears.forEach(year => {
         year.closures.forEach((closure: SchoolClosure) => {
             let current = new Date(closure.startDate);
@@ -2483,11 +2635,12 @@ const App: React.FC = () => {
   }, [currentDate, provisionalPeriods]);
 
   const handleSaveTimeSlot = (hour: number, newLabel: string) => {
+      const auth = getAuthState();
       const nowIso = new Date().toISOString();
       if (activeProvisionalPeriodForCurrentDate) {
-        const updatedPeriods = provisionalPeriods.map(p => {
+        const updatedPeriods = auth.provisionalPeriods.map(p => {
           if (p.id === activeProvisionalPeriodForCurrentDate.id) {
-            const currentSlots = p.timeSlots ? { ...p.timeSlots } : { ...timeSlots };
+            const currentSlots = p.timeSlots ? { ...p.timeSlots } : { ...auth.timeSlots };
             return {
               ...p,
               updatedAt: nowIso,
@@ -2499,35 +2652,35 @@ const App: React.FC = () => {
           }
           return p;
         });
-        safeSetLocalStorage('magiclass_time_settings_updated_at', nowIso);
         setProvisionalPeriods(updatedPeriods);
         setIsEditTimeModalOpen(false);
-        persistLocalChanges({ provisionalPeriods: updatedPeriods });
+        persistLocalChanges({ provisionalPeriods: updatedPeriods, timeSettingsUpdatedAt: nowIso });
         return;
       }
 
       const [startStr, endStr] = newLabel.split('-').map(s => s.trim());
       const newDuration = timeToMinutes(endStr) - timeToMinutes(startStr);
-      const updatedDurations = { ...durations, [hour]: newDuration };
+      const updatedDurations = { ...auth.durations, [hour]: newDuration };
       setDurations(updatedDurations);
-      const firstHourStartMin = timeToMinutes((timeSlots[1] || DEFAULT_TIME_SLOTS[1] || '08:00 - 09:00').split('-')[0].trim());
-      const newTimeSlots = recalculateScheduleChain(updatedDurations, recesses, hour === 1 ? timeToMinutes(startStr) : firstHourStartMin);
-      safeSetLocalStorage('magiclass_time_settings_updated_at', nowIso);
+      const firstHourStartMin = timeToMinutes((auth.timeSlots[1] || DEFAULT_TIME_SLOTS[1] || '08:00 - 09:00').split('-')[0].trim());
+      const newTimeSlots = recalculateScheduleChain(updatedDurations, auth.recesses, hour === 1 ? timeToMinutes(startStr) : firstHourStartMin);
       setTimeSlots(newTimeSlots);
       setIsEditTimeModalOpen(false);
-      persistLocalChanges({ timeSlots: newTimeSlots, durations: updatedDurations });
+      persistLocalChanges({ timeSlots: newTimeSlots, durations: updatedDurations, timeSettingsUpdatedAt: nowIso });
   };
 
   const handleSaveRecesses = (newRecesses: Recess[]) => {
+      const auth = getAuthState();
       const nowIso = new Date().toISOString();
       setRecesses(newRecesses); setIsRecessModalOpen(false);
-      const firstHourStartMin = timeToMinutes((timeSlots[1] || DEFAULT_TIME_SLOTS[1] || '08:00 - 09:00').split('-')[0].trim());
-      const newTimeSlots = recalculateScheduleChain(durations, newRecesses, firstHourStartMin);
-      safeSetLocalStorage('magiclass_time_settings_updated_at', nowIso);
-      setTimeSlots(newTimeSlots); persistLocalChanges({ recesses: newRecesses, timeSlots: newTimeSlots });
+      const firstHourStartMin = timeToMinutes((auth.timeSlots[1] || DEFAULT_TIME_SLOTS[1] || '08:00 - 09:00').split('-')[0].trim());
+      const newTimeSlots = recalculateScheduleChain(auth.durations, newRecesses, firstHourStartMin);
+      setTimeSlots(newTimeSlots);
+      persistLocalChanges({ recesses: newRecesses, timeSlots: newTimeSlots, timeSettingsUpdatedAt: nowIso });
   };
 
   const handleSaveSubjects = (newSubjects: Subject[]) => {
+    const auth = getAuthState();
     if (!activeSchoolYear) {
       setSubjects(newSubjects);
       persistLocalChanges({ subjects: newSubjects });
@@ -2537,13 +2690,14 @@ const App: React.FC = () => {
       ...s,
       schoolYearId: activeSchoolYear.id
     }));
-    const otherYearsSubjects = subjects.filter(s => s.schoolYearId && s.schoolYearId !== activeSchoolYear.id);
+    const otherYearsSubjects = auth.subjects.filter(s => s.schoolYearId && s.schoolYearId !== activeSchoolYear.id);
     const combined = [...otherYearsSubjects, ...tagged];
     setSubjects(combined);
     persistLocalChanges({ subjects: combined });
   };
 
   const handleSaveClasses = (newClasses: ClassEntity[]) => {
+    const auth = getAuthState();
     if (!activeSchoolYear) {
       setClasses(newClasses);
       persistLocalChanges({ classes: newClasses });
@@ -2553,7 +2707,7 @@ const App: React.FC = () => {
       ...c,
       schoolYearId: activeSchoolYear.id
     }));
-    const otherYearsClasses = classes.filter(c => c.schoolYearId && c.schoolYearId !== activeSchoolYear.id);
+    const otherYearsClasses = auth.classes.filter(c => c.schoolYearId && c.schoolYearId !== activeSchoolYear.id);
     const combined = [...otherYearsClasses, ...tagged];
     setClasses(combined);
     persistLocalChanges({ classes: combined });
@@ -2561,64 +2715,63 @@ const App: React.FC = () => {
 
   const handleSaveLinkedSubjectGroups = (newGroups: LinkedSubjectGroup[]) => { 
     setLinkedSubjectGroups(newGroups); 
-    localStorage.setItem('techdraw_linked_subject_groups', JSON.stringify(newGroups));
     persistLocalChanges({ linkedSubjectGroups: newGroups }); 
   };
 
   const handleSaveMaxHours = (newMax: number) => {
+      const auth = getAuthState();
       const nowIso = new Date().toISOString();
-      safeSetLocalStorage('magiclass_time_settings_updated_at', nowIso);
       setMaxHours(newMax);
-      const updatedTimeSlots = { ...timeSlots };
-      const updatedDurations = { ...durations };
+      const updatedTimeSlots = { ...auth.timeSlots };
+      const updatedDurations = { ...auth.durations };
       let changed = false;
       for(let i=1; i<=newMax; i++) {
           if (!updatedTimeSlots[i]) { updatedTimeSlots[i] = DEFAULT_TIME_SLOTS[i] || "00:00 - 00:00"; changed = true; }
           if (!updatedDurations[i]) { updatedDurations[i] = DEFAULT_DURATIONS[i] || 60; changed = true; }
       }
       if (changed) { setTimeSlots(updatedTimeSlots); setDurations(updatedDurations); }
-      persistLocalChanges({ maxHours: newMax, timeSlots: changed ? updatedTimeSlots : timeSlots, durations: changed ? updatedDurations : durations });
+      persistLocalChanges({
+        maxHours: newMax,
+        timeSlots: changed ? updatedTimeSlots : auth.timeSlots,
+        durations: changed ? updatedDurations : auth.durations,
+        timeSettingsUpdatedAt: nowIso
+      });
   };
 
   const handleSaveTaskTemplates = (newTemplates: TaskTemplate[]) => {
-      if (JSON.stringify(newTemplates) === JSON.stringify(taskTemplates)) return;
+      const auth = getAuthState();
+      if (JSON.stringify(newTemplates) === JSON.stringify(auth.taskTemplates)) return;
       setTaskTemplates(newTemplates);
       persistLocalChanges({ taskTemplates: newTemplates });
   };
 
   const handleSaveProvisionalPeriods = (newPeriods: ProvisionalSchedulePeriod[]) => {
+      const auth = getAuthState();
       const nowIso = new Date().toISOString();
       const stampedPeriods = newPeriods.map(np => {
-        const prev = provisionalPeriods.find(op => op.id === np.id);
+        const prev = auth.provisionalPeriods.find(op => op.id === np.id);
         const isModified = !prev || JSON.stringify(prev) !== JSON.stringify(np);
         return isModified ? { ...np, updatedAt: nowIso } : np;
       });
-      safeSetLocalStorage('magiclass_time_settings_updated_at', nowIso);
       setProvisionalPeriods(stampedPeriods);
-      const updatedSchedule = syncProvisionalPeriodsWithSchedule(schedule, stampedPeriods, schoolYears);
+      const updatedSchedule = syncProvisionalPeriodsWithSchedule(auth.schedule, stampedPeriods, auth.schoolYears);
       const reallocatedNotes = reallocateLessonNotesForPeriods(
-        lessonNotes,
-        schedule,
+        auth.lessonNotes,
+        auth.schedule,
         updatedSchedule,
-        provisionalPeriods,
+        auth.provisionalPeriods,
         stampedPeriods,
-        schoolYears,
+        auth.schoolYears,
         visibleDays,
-        maxHours
+        auth.maxHours
       );
       setSchedule(updatedSchedule);
       setLessonNotes(reallocatedNotes);
-      try {
-        localStorage.setItem('techdraw_provisional_periods', JSON.stringify(stampedPeriods));
-        localStorage.setItem('techdraw_schedule', JSON.stringify(updatedSchedule));
-        localStorage.setItem('techdraw_notes', JSON.stringify(reallocatedNotes));
-      } catch (e) {
-        console.warn('LocalStorage error:', e);
-      }
       persistLocalChanges({
         provisionalPeriods: stampedPeriods,
         schedule: updatedSchedule,
-        lessonNotes: reallocatedNotes
+        lessonNotes: reallocatedNotes,
+        timeSettingsUpdatedAt: nowIso
       });
   };
 
@@ -2835,7 +2988,7 @@ const App: React.FC = () => {
     fileName?: string
   ) => {
     // 1. Crea snapshot automatico di sicurezza dello stato corrente prima di qualsiasi modifica
-    const previousState = buildCurrentLocalAppStateRef.current();
+    const previousState = getAuthState();
     const safetySnapshot = await createLocalSnapshot(
       previousState,
       'pre_restore',
@@ -2847,23 +3000,38 @@ const App: React.FC = () => {
         backupJson,
         targetYearSummary,
         currentState: {
-          schoolYears,
-          schedule,
-          lessonNotes,
-          specialDays,
-          schoolClosures,
-          provisionalPeriods,
-          classes,
-          subjects,
-          taskTemplates,
-          linkedSubjectGroups,
-          timeSlots,
-          durations,
-          recesses,
-          maxHours,
+          schoolYears: previousState.schoolYears,
+          schedule: previousState.schedule,
+          lessonNotes: previousState.lessonNotes,
+          specialDays: previousState.specialDays,
+          schoolClosures: previousState.schoolClosures,
+          provisionalPeriods: previousState.provisionalPeriods,
+          classes: previousState.classes,
+          subjects: previousState.subjects,
+          taskTemplates: previousState.taskTemplates,
+          linkedSubjectGroups: previousState.linkedSubjectGroups,
+          timeSlots: previousState.timeSlots,
+          durations: previousState.durations,
+          recesses: previousState.recesses,
+          maxHours: previousState.maxHours,
           currentDate
         }
       });
+
+      const restoredYearRecord =
+        result.newState.schoolYears.find(
+          (y) => y.label === targetYearSummary.label || (y.startDate === targetYearSummary.startDate && y.endDate === targetYearSummary.endDate)
+        ) || result.newState.schoolYears[0];
+
+      const parseDateIsoMidday = (dateStr?: string, fallback?: string): string => {
+        if (!dateStr) return fallback || new Date().toISOString();
+        const parts = dateStr.split('-').map(Number);
+        if (parts.length === 3 && !parts.some(isNaN)) {
+          return new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0).toISOString();
+        }
+        const parsed = new Date(dateStr);
+        return isNaN(parsed.getTime()) ? (fallback || new Date().toISOString()) : parsed.toISOString();
+      };
 
       const nextTimeSettingsUpdatedAt = new Date().toISOString();
       const fullRestoredState: LocalAppState = {
@@ -2882,6 +3050,16 @@ const App: React.FC = () => {
         durations: result.newState.durations && Object.keys(result.newState.durations).length > 0 ? result.newState.durations : previousState.durations,
         recesses: result.newState.recesses !== undefined ? result.newState.recesses : previousState.recesses,
         maxHours: result.newState.maxHours || previousState.maxHours,
+        schoolStartDate: restoredYearRecord?.startDate
+          ? parseDateIsoMidday(restoredYearRecord.startDate, previousState.schoolStartDate)
+          : previousState.schoolStartDate,
+        schoolEndDate: restoredYearRecord?.endDate
+          ? parseDateIsoMidday(restoredYearRecord.endDate, previousState.schoolEndDate)
+          : previousState.schoolEndDate,
+        semesterSplitDate: restoredYearRecord?.splitDate
+          ? parseDateIsoMidday(restoredYearRecord.splitDate, previousState.semesterSplitDate)
+          : previousState.semesterSplitDate,
+        isSixDayWeek: restoredYearRecord ? Boolean(restoredYearRecord.isSixDayWeek) : previousState.isSixDayWeek,
         timeSettingsUpdatedAt: nextTimeSettingsUpdatedAt
       };
 
@@ -2912,6 +3090,7 @@ const App: React.FC = () => {
       safeSetLocalStorage('magiclass_last_backup_source', 'restore');
       safeSetLocalStorage('magiclass_last_restored_backup_time', finalBackupTimestamp);
       setLastBackupTime(finalBackupTimestamp);
+      setPendingBackupFolderRecovery(null);
 
       return result;
     } catch (err) {
@@ -2932,6 +3111,195 @@ const App: React.FC = () => {
       throw err;
     }
   };
+
+  const handleRecoverLatestFromConfiguredFolder = useCallback(async (opts?: {
+    silentIfAlreadyUpToDate?: boolean;
+    requestPermission?: boolean;
+    allowPickIfNoFolder?: boolean;
+    onlyIfRicherOrEmpty?: boolean;
+  }): Promise<{ ok: boolean; fileName?: string; folderName?: string; message: string }> => {
+    const requestPermission = opts?.requestPermission ?? true;
+    const allowPickIfNoFolder = opts?.allowPickIfNoFolder ?? false;
+    const silentIfAlreadyUpToDate = opts?.silentIfAlreadyUpToDate ?? false;
+    const onlyIfRicherOrEmpty = opts?.onlyIfRicherOrEmpty ?? false;
+
+    if (isAutoRecoveringBackup) {
+      return { ok: false, message: 'Recupero automatico già in corso...' };
+    }
+
+    setIsAutoRecoveringBackup(true);
+    try {
+      let discovery = await findLatestValidBackupInSavedDirectory({ requestPermission });
+
+      if ((discovery.status === 'no_folder' || discovery.status === 'folder_unavailable') && allowPickIfNoFolder) {
+        const picked = await configureBackupDirectory();
+        if (!picked) {
+          return { ok: false, message: 'Selezione della cartella di backup annullata.' };
+        }
+        discovery = await findLatestValidBackupInSavedDirectory({ requestPermission: true });
+      }
+
+      if (discovery.status !== 'found' || !discovery.backupJson || !discovery.fileName) {
+        if (discovery.status === 'needs_permission' && discovery.folderName) {
+          setPendingBackupFolderRecovery({
+            folderName: discovery.folderName,
+            reason: 'available_folder'
+          });
+        }
+        const fallbackMsg = discovery.message || 'Nessun backup valido trovato nella cartella configurata.';
+        if (!silentIfAlreadyUpToDate) {
+          showToastRef.current(
+            fallbackMsg,
+            discovery.status === 'needs_permission' ? 'warning' : 'error',
+            { durationMs: 7000 }
+          );
+        }
+        return {
+          ok: false,
+          folderName: discovery.folderName,
+          message: fallbackMsg
+        };
+      }
+
+      const fileName = discovery.fileName;
+      const backupJson = discovery.backupJson;
+      const lastModified = discovery.lastModified || Date.now();
+      const folderName = discovery.folderName || 'cartella backup';
+      const backupSignature = `${fileName}|${lastModified}`;
+      const lastRecoveredSig = localStorage.getItem('magiclass_last_auto_recovered_backup_sig') || '';
+
+      const previousState = getAuthState();
+      const currentRichness = computeUserDataRichnessScore(previousState);
+      const currentIsEmpty = isLikelyDefaultEmptyState(previousState);
+
+      const candidateRecovery = performSafeCompleteBackupRecovery({
+        backupJson,
+        fileName,
+        currentState: {
+          ...previousState,
+          currentDate
+        },
+        preserveLocalMissingEntries: true
+      });
+      const recoveredState: LocalAppState = candidateRecovery.newState;
+      const candidateRichness = computeUserDataRichnessScore(recoveredState);
+
+      if (onlyIfRicherOrEmpty) {
+        if (lastRecoveredSig === backupSignature) {
+          return {
+            ok: true,
+            fileName,
+            folderName,
+            message: `Ultimo backup "${fileName}" già applicato.`
+          };
+        }
+        if (!currentIsEmpty && candidateRichness <= currentRichness) {
+          return {
+            ok: true,
+            fileName,
+            folderName,
+            message: `I dati locali correnti sono già aggiornati rispetto a "${fileName}".`
+          };
+        }
+      }
+
+      // 1. Proteggi sempre eventuali dati locali prima del ripristino tramite snapshot pre_restore
+      const safetySnapshot = await createLocalSnapshot(
+        previousState,
+        'pre_restore',
+        `Stato pre-recupero automatico da ${fileName}`
+      );
+
+      try {
+        // 2. Scrivi e verifica in IndexedDB + specchio atomico localStorage
+        const writeResult = await saveAppStateToLocalDb(recoveredState);
+        if (!writeResult.ok || !writeResult.verified) {
+          throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il recupero automatico.');
+        }
+
+        applyLocalAppStateToReact(recoveredState, { resetHistory: true });
+        setPersistenceStatus((prev) => ({
+          phase: 'saved',
+          revision: writeResult.revision || prev.revision,
+          lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
+          storageEngine: writeResult.storageEngine,
+          pendingWrites: 0
+        }));
+
+        const activeRecoveredYear =
+          recoveredState.schoolYears.find(
+            (y) => getLocalDateStr(currentDate) >= y.startDate && getLocalDateStr(currentDate) <= y.endDate
+          ) || recoveredState.schoolYears[recoveredState.schoolYears.length - 1];
+        if (activeRecoveredYear?.startDate) {
+          const curStr = getLocalDateStr(currentDate);
+          if (curStr < activeRecoveredYear.startDate || curStr > activeRecoveredYear.endDate) {
+            const [y, m, d] = activeRecoveredYear.startDate.split('-').map(Number);
+            if (y && m && d) {
+              setCurrentDate(new Date(y, m - 1, d, 12, 0, 0));
+            }
+          }
+        }
+
+        const extractedTimestamp =
+          discovery.backupTimestamp ||
+          extractBackupTimestamp(backupJson, fileName) ||
+          new Date(lastModified).toISOString();
+        safeSetLocalStorage(LAST_BACKUP_STORAGE_KEY, extractedTimestamp);
+        safeSetLocalStorage('magiclass_last_backup_source', 'auto_recovery');
+        safeSetLocalStorage('magiclass_last_restored_backup_time', extractedTimestamp);
+        safeSetLocalStorage('magiclass_last_auto_recovered_backup_sig', backupSignature);
+        setLastBackupTime(extractedTimestamp);
+        setPendingBackupFolderRecovery(null);
+
+        const preservedParts: string[] = [];
+        if (candidateRecovery.stats.preservedLocalNotesCount > 0) {
+          preservedParts.push(`${candidateRecovery.stats.preservedLocalNotesCount} note locali protette`);
+        }
+        if (candidateRecovery.stats.preservedLocalTemplatesCount > 0) {
+          preservedParts.push(`${candidateRecovery.stats.preservedLocalTemplatesCount} attività locali protette`);
+        }
+        const preservedSuffix = preservedParts.length > 0 ? ` (${preservedParts.join(', ')})` : '';
+        const skippedCount = discovery.skippedInvalidFiles?.length || 0;
+        const skippedSuffix =
+          skippedCount > 0
+            ? ` • ${skippedCount} file non validi ignorati`
+            : '';
+
+        const totalNotesAfter = recoveredState.lessonNotes.length;
+        const totalLessonsAfter = recoveredState.schedule.length;
+        const successMsg = `Ultimo backup "${fileName}" recuperato da "${folderName}" (${totalLessonsAfter} lezioni, ${totalNotesAfter} note)${preservedSuffix}${skippedSuffix}.`;
+        showToastRef.current(successMsg, 'success', { durationMs: 8500 });
+
+        return {
+          ok: true,
+          fileName,
+          folderName,
+          message: successMsg
+        };
+      } catch (writeErr: any) {
+        if (safetySnapshot && safetySnapshot.data) {
+          const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
+          applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
+          if (rollbackRes.ok && rollbackRes.verified) {
+            setPersistenceStatus((prev) => ({
+              phase: 'saved',
+              revision: rollbackRes.revision || prev.revision,
+              lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
+              storageEngine: rollbackRes.storageEngine,
+              pendingWrites: 0
+            }));
+          }
+        }
+        const errMsg = `Errore durante il recupero da "${fileName}": ${writeErr?.message || String(writeErr)}. Lo stato precedente è stato preservato.`;
+        showToastRef.current(errMsg, 'error', { durationMs: 8500 });
+        return { ok: false, fileName, folderName, message: errMsg };
+      }
+    } finally {
+      setIsAutoRecoveringBackup(false);
+    }
+  }, [isAutoRecoveringBackup, getAuthState, applyLocalAppStateToReact, currentDate]);
+
+  autoRecoverLatestBackupRef.current = handleRecoverLatestFromConfiguredFolder;
 
   const handleRollbackToSnapshot = async (snapshotId: string): Promise<boolean> => {
     const snap = await getSnapshotById(snapshotId);
@@ -3139,6 +3507,43 @@ const App: React.FC = () => {
 
   return (
     <div className="h-[100dvh] w-screen bg-slate-50 flex flex-col text-slate-900">
+      {pendingBackupFolderRecovery && (
+        <div className="shrink-0 bg-emerald-50 border-b border-emerald-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950 z-40">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-block w-2 h-2 rounded-full bg-emerald-600 shrink-0" />
+            <span className="font-semibold">
+              Cartella backup "{pendingBackupFolderRecovery.folderName}" trovata:
+            </span>
+            <span className="text-emerald-800 truncate">
+              autorizza la lettura per recuperare automaticamente l&apos;ultimo backup valido proteggendo i dati locali.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isAutoRecoveringBackup}
+              onClick={() => {
+                void handleRecoverLatestFromConfiguredFolder({
+                  requestPermission: true,
+                  allowPickIfNoFolder: false,
+                  onlyIfRicherOrEmpty: false
+                });
+              }}
+              className="px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold transition-colors cursor-pointer"
+            >
+              {isAutoRecoveringBackup ? 'Recupero in corso...' : 'Recupera ultimo backup'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingBackupFolderRecovery(null)}
+              aria-label="Chiudi avviso recupero backup"
+              className="px-2 py-1 rounded-md text-emerald-800 hover:bg-emerald-100 font-semibold transition-colors cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
       <ScheduleView 
         schedule={filteredSchedule} provisionalPeriods={provisionalPeriods} lessonNotes={lessonNotes} currentDate={currentDate} schoolStartDate={schoolStartDate} schoolEndDate={schoolEndDate} schoolYears={schoolYears} semesterSplitDate={semesterSplitDate} specialDays={specialDays} timeSlots={timeSlots} recesses={recesses} subjects={activeSubjects} classes={activeClasses} activeDays={visibleDays} maxHours={maxHours} highlightedLessonId={highlightedLessonId}
         focusClass={focusClass}
@@ -3186,7 +3591,8 @@ const App: React.FC = () => {
           onEdit={() => { setIsAssignmentModalOpen(false); setTimeout(() => setIsAddLessonModalOpen(true), 100); }}
           students={activeClasses.find(c => c.name.replace(/\s+/g, '').toUpperCase() === selectedLesson.lesson.className.replace(/\s+/g, '').toUpperCase())?.students || []}
           onAddRecoveryNote={(absentNames, examType) => {
-            const next = findNextValidLesson(selectedLesson.dateStr, selectedLesson.lesson.className, selectedLesson.lesson.subject, schedule, specialDays, lessonNotes, visibleDays, true);
+            const auth = getAuthState();
+            const next = findNextValidLesson(selectedLesson.dateStr, selectedLesson.lesson.className, selectedLesson.lesson.subject, auth.schedule, auth.specialDays, auth.lessonNotes, visibleDays, true);
             if (next) {
               const { lesson: targetLesson, dateStr: targetDateStr } = next;
               
@@ -3198,8 +3604,8 @@ const App: React.FC = () => {
                   recoveryText = `RECUPERO ${typeLabel}: ${absentNames.join(', ')}`;
               }
               
-              let newNotes = [...lessonNotes];
-              const targetNoteIndex = findTargetNoteIndex(newNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, schedule, subjects, linkedSubjectGroups);
+              let newNotes = [...auth.lessonNotes];
+              const targetNoteIndex = findTargetNoteIndex(newNotes, targetLesson.id, targetDateStr, targetLesson.className, targetLesson.subject, targetLesson.hour, auth.schedule, auth.subjects, auth.linkedSubjectGroups);
               
               let targetNote: LessonNote;
               if (targetNoteIndex >= 0) {
@@ -3250,6 +3656,13 @@ const App: React.FC = () => {
         onClose={() => setIsBackupModalOpen(false)} 
         onExportTasks={handleExportTasks}
         onSelectiveRestore={handleSelectiveRestore}
+        onRecoverLatestFromFolder={() =>
+          handleRecoverLatestFromConfiguredFolder({
+            requestPermission: true,
+            allowPickIfNoFolder: true,
+            onlyIfRicherOrEmpty: false
+          })
+        }
         onRollbackToSnapshot={handleRollbackToSnapshot}
         getBackupPayload={getFullBackupPayload}
         schoolYears={schoolYears}

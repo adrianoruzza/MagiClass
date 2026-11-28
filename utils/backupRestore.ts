@@ -1053,3 +1053,226 @@ export const performSelectiveRestore = (params: RestoreParams): RestoreResult =>
     }
   };
 };
+
+export interface CompleteBackupRecoveryParams {
+  backupJson: any;
+  fileName?: string;
+  currentState: RestoreParams['currentState'] & {
+    schoolStartDate: string;
+    schoolEndDate: string;
+    semesterSplitDate: string;
+    isSixDayWeek: boolean;
+  };
+  preserveLocalMissingEntries?: boolean;
+}
+
+export interface CompleteBackupRecoveryResult {
+  newState: RestoreResult['newState'] & {
+    schoolStartDate: string;
+    schoolEndDate: string;
+    semesterSplitDate: string;
+    isSixDayWeek: boolean;
+    timeSettingsUpdatedAt: string;
+  };
+  restoredYearLabels: string[];
+  stats: {
+    yearsRestored: number;
+    lessonsRestored: number;
+    notesRestored: number;
+    specialDaysRestored: number;
+    closuresRestored: number;
+    provisionalPeriodsRestored: number;
+    classesRestored: number;
+    subjectsRestored: number;
+    taskTemplatesRestored: number;
+    preservedLocalNotesCount: number;
+    preservedLocalTemplatesCount: number;
+  };
+}
+
+const buildNoteMergeKey = (n: LessonNote): string => {
+  const datePart = (n.date || '').slice(0, 10);
+  const classPart = (n.className || '').replace(/\s+/g, '').toUpperCase();
+  const subjectPart = (n.subject || '').trim().toLowerCase();
+  const hourPart = n.hour !== undefined && n.hour !== null ? String(n.hour) : '';
+  return classPart ? `${datePart}|${classPart}|${subjectPart}|${hourPart}` : `${datePart}|${n.lessonId}`;
+};
+
+const noteHasMeaningfulText = (n: LessonNote): boolean => {
+  return Boolean(
+    (n.toCheck && n.toCheck.trim()) ||
+    (n.toDo && n.toDo.trim()) ||
+    (n.misc && n.misc.trim()) ||
+    (n.type && n.type !== 'lesson') ||
+    n.reSynced ||
+    n.votoSynced
+  );
+};
+
+/**
+ * Ripristina in modo sicuro TUTTI gli anni scolastici presenti in un file di backup validato,
+ * proteggendo al tempo stesso eventuali note o gruppi compiti locali non presenti nel backup
+ * (per evitare la sovrascrittura accidentale di lavoro locale più recente).
+ */
+export const performSafeCompleteBackupRecovery = (
+  params: CompleteBackupRecoveryParams
+): CompleteBackupRecoveryResult => {
+  const { backupJson, fileName, currentState, preserveLocalMissingEntries = true } = params;
+
+  const inspection = inspectBackupData(
+    backupJson,
+    currentState.schoolYears,
+    currentState.currentDate,
+    fileName
+  );
+
+  if (!inspection.isValid || inspection.detectedYears.length === 0) {
+    throw new Error(
+      inspection.errorMessage || 'Il file di backup non contiene dati di anni scolastici validi.'
+    );
+  }
+
+  // Salva una copia delle note e dei template locali esistenti prima del ripristino per protezione dati più recenti
+  const originalLocalNotes = Array.isArray(currentState.lessonNotes) ? [...currentState.lessonNotes] : [];
+  const originalLocalTemplates = Array.isArray(currentState.taskTemplates) ? [...currentState.taskTemplates] : [];
+
+  let rollingState: RestoreParams['currentState'] = {
+    ...currentState
+  };
+
+  let totalLessons = 0;
+  let totalNotes = 0;
+  let totalSpecialDays = 0;
+  let totalClosures = 0;
+  let totalProvisional = 0;
+  let totalClasses = 0;
+  let totalSubjects = 0;
+  let totalTaskTemplates = 0;
+  const restoredYearLabels: string[] = [];
+
+  for (const yearSummary of inspection.detectedYears) {
+    const res = performSelectiveRestore({
+      backupJson,
+      targetYearSummary: yearSummary,
+      currentState: rollingState
+    });
+
+    rollingState = {
+      ...rollingState,
+      ...res.newState
+    };
+
+    restoredYearLabels.push(res.restoredYearLabel);
+    totalLessons += res.stats.lessonsRestored;
+    totalNotes += res.stats.notesRestored;
+    totalSpecialDays += res.stats.specialDaysRestored;
+    totalClosures += res.stats.closuresRestored;
+    totalProvisional += res.stats.provisionalPeriodsRestored;
+    totalClasses = Math.max(totalClasses, res.stats.classesRestored);
+    totalSubjects = Math.max(totalSubjects, res.stats.subjectsRestored);
+    totalTaskTemplates = Math.max(totalTaskTemplates, res.stats.taskTemplatesRestored);
+  }
+
+  // Protezione non distruttiva: conserva eventuali note locali significative non presenti nel backup
+  let preservedLocalNotesCount = 0;
+  let finalLessonNotes = [...rollingState.lessonNotes];
+  if (preserveLocalMissingEntries && originalLocalNotes.length > 0) {
+    const restoredKeys = new Set(finalLessonNotes.map(buildNoteMergeKey));
+    const restoredLessonDateKeys = new Set(
+      finalLessonNotes.map(n => `${(n.date || '').slice(0, 10)}|${n.lessonId}`)
+    );
+
+    for (const localNote of originalLocalNotes) {
+      if (!localNote || !localNote.date || !noteHasMeaningfulText(localNote)) continue;
+      const mergeKey = buildNoteMergeKey(localNote);
+      const idDateKey = `${localNote.date.slice(0, 10)}|${localNote.lessonId}`;
+      if (!restoredKeys.has(mergeKey) && !restoredLessonDateKeys.has(idDateKey)) {
+        finalLessonNotes.push(localNote);
+        restoredKeys.add(mergeKey);
+        restoredLessonDateKeys.add(idDateKey);
+        preservedLocalNotesCount++;
+      }
+    }
+  }
+
+  // Protezione non distruttiva: conserva eventuali gruppi compiti locali non presenti nel backup
+  let preservedLocalTemplatesCount = 0;
+  let finalTaskTemplates = [...rollingState.taskTemplates];
+  if (preserveLocalMissingEntries && originalLocalTemplates.length > 0) {
+    const seenIds = new Set(finalTaskTemplates.map(t => t.id));
+    const seenTitles = new Set(finalTaskTemplates.map(t => (t.title || '').trim().toLowerCase()).filter(Boolean));
+    for (const localTpl of originalLocalTemplates) {
+      const titleKey = (localTpl.title || '').trim().toLowerCase();
+      if (!seenIds.has(localTpl.id) && (!titleKey || !seenTitles.has(titleKey))) {
+        finalTaskTemplates.push(localTpl);
+        seenIds.add(localTpl.id);
+        if (titleKey) seenTitles.add(titleKey);
+        preservedLocalTemplatesCount++;
+      }
+    }
+  }
+
+  // Deriva le date globali coerenti dall'anno scolastico attivo
+  const todayStr = getLocalDateStr(currentState.currentDate);
+  const activeYearAfter =
+    rollingState.schoolYears.find(y => todayStr >= y.startDate && todayStr <= y.endDate) ||
+    rollingState.schoolYears[rollingState.schoolYears.length - 1] ||
+    rollingState.schoolYears[0];
+
+  const toNoonIso = (dateStr: string | undefined, fallbackIso: string): string => {
+    if (!dateStr) return fallbackIso;
+    const parts = dateStr.slice(0, 10).split('-').map(Number);
+    if (parts.length === 3 && !parts.some(isNaN)) {
+      return new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0).toISOString();
+    }
+    const parsed = new Date(dateStr);
+    return isNaN(parsed.getTime()) ? fallbackIso : parsed.toISOString();
+  };
+
+  const resolvedStartIso = toNoonIso(activeYearAfter?.startDate, currentState.schoolStartDate);
+  const resolvedEndIso = toNoonIso(activeYearAfter?.endDate, currentState.schoolEndDate);
+  const resolvedSplitIso = toNoonIso(activeYearAfter?.splitDate, currentState.semesterSplitDate);
+  const resolvedIsSixDay =
+    activeYearAfter?.isSixDayWeek !== undefined ? activeYearAfter.isSixDayWeek : currentState.isSixDayWeek;
+
+  const nowIso = new Date().toISOString();
+
+  return {
+    newState: {
+      schoolYears: rollingState.schoolYears,
+      schedule: rollingState.schedule,
+      lessonNotes: finalLessonNotes,
+      specialDays: rollingState.specialDays,
+      schoolClosures: activeYearAfter?.closures || rollingState.schoolClosures,
+      provisionalPeriods: rollingState.provisionalPeriods,
+      classes: rollingState.classes,
+      subjects: rollingState.subjects,
+      taskTemplates: finalTaskTemplates,
+      linkedSubjectGroups: rollingState.linkedSubjectGroups,
+      timeSlots: rollingState.timeSlots,
+      durations: rollingState.durations,
+      recesses: rollingState.recesses,
+      maxHours: rollingState.maxHours,
+      schoolStartDate: resolvedStartIso,
+      schoolEndDate: resolvedEndIso,
+      semesterSplitDate: resolvedSplitIso,
+      isSixDayWeek: resolvedIsSixDay,
+      timeSettingsUpdatedAt: nowIso
+    },
+    restoredYearLabels,
+    stats: {
+      yearsRestored: inspection.detectedYears.length,
+      lessonsRestored: totalLessons,
+      notesRestored: totalNotes,
+      specialDaysRestored: totalSpecialDays,
+      closuresRestored: totalClosures,
+      provisionalPeriodsRestored: totalProvisional,
+      classesRestored: totalClasses,
+      subjectsRestored: totalSubjects,
+      taskTemplatesRestored: totalTaskTemplates,
+      preservedLocalNotesCount,
+      preservedLocalTemplatesCount
+    }
+  };
+};
+

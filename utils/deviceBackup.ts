@@ -38,6 +38,33 @@ export interface QuickBackupResult {
   message: string;
 }
 
+export interface SavedBackupDirectoryStatus {
+  supported: boolean;
+  hasSavedFolder: boolean;
+  folderName: string | null;
+  permissionState: 'granted' | 'prompt' | 'denied' | 'unsupported';
+}
+
+export interface LatestBackupDiscoveryResult {
+  status:
+    | 'found'
+    | 'needs_permission'
+    | 'no_folder'
+    | 'no_valid_backup'
+    | 'folder_unavailable'
+    | 'unsupported';
+  folderName?: string;
+  fileName?: string;
+  size?: number;
+  lastModified?: number;
+  backupTimestamp?: string | null;
+  backupJson?: any;
+  integrityStatus?: 'verified' | 'legacy_unverified';
+  schemaVersion?: string;
+  skippedInvalidFiles?: string[];
+  message?: string;
+}
+
 export const formatLastBackupTimestamp = (isoStringOrDate?: string | Date | null): string => {
   if (!isoStringOrDate) {
     return '';
@@ -353,6 +380,283 @@ const ensureDirectoryPermission = async (
 };
 
 /**
+ * Estrae il timestamp in millisecondi dal nome file di backup MagiClass
+ * (es. MagiClass_Backup_2026-11-28_124500.json o backup_magiclass_2026-11-28_124500.json).
+ */
+export const parseBackupFileNameTimestampMs = (fileName: string): number => {
+  if (!fileName) return 0;
+  const fullMatch = fileName.match(/(\d{4})-(\d{2})-(\d{2})[_\sT](\d{2})[-.:]?(\d{2})[-.:]?(\d{2})?/);
+  if (fullMatch) {
+    const year = parseInt(fullMatch[1], 10);
+    const month = parseInt(fullMatch[2], 10);
+    const day = parseInt(fullMatch[3], 10);
+    const hour = parseInt(fullMatch[4], 10);
+    const min = parseInt(fullMatch[5], 10);
+    const sec = fullMatch[6] ? parseInt(fullMatch[6], 10) : 0;
+    const d = new Date(year, month - 1, day, hour, min, sec);
+    if (!isNaN(d.getTime())) return d.getTime();
+  }
+  const dateOnly = fileName.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (dateOnly) {
+    const d = new Date(
+      parseInt(dateOnly[1], 10),
+      parseInt(dateOnly[2], 10) - 1,
+      parseInt(dateOnly[3], 10),
+      12,
+      0,
+      0
+    );
+    if (!isNaN(d.getTime())) return d.getTime();
+  }
+  return 0;
+};
+
+const isStandardMagiClassBackupFileName = (fileName: string): boolean => {
+  return /^(MagiClass_Backup_|backup_magiclass_).+\.json$/i.test(fileName);
+};
+
+/**
+ * Verifica in modo non invasivo (senza aprire finestre o prompt) se esiste già
+ * una cartella di backup configurata da MagiClass e qual è lo stato del permesso di lettura.
+ */
+export const getSavedBackupDirectoryStatus = async (): Promise<SavedBackupDirectoryStatus> => {
+  if (!isFileSystemAccessSupported()) {
+    return {
+      supported: false,
+      hasSavedFolder: false,
+      folderName: null,
+      permissionState: 'unsupported'
+    };
+  }
+
+  const dirHandle = await getSavedDirectoryHandle();
+  if (!dirHandle) {
+    return {
+      supported: true,
+      hasSavedFolder: false,
+      folderName: null,
+      permissionState: 'prompt'
+    };
+  }
+
+  try {
+    // @ts-ignore
+    const perm = await dirHandle.queryPermission({ mode: 'read' });
+    return {
+      supported: true,
+      hasSavedFolder: true,
+      folderName: dirHandle.name,
+      permissionState: perm === 'granted' ? 'granted' : perm === 'denied' ? 'denied' : 'prompt'
+    };
+  } catch {
+    return {
+      supported: true,
+      hasSavedFolder: true,
+      folderName: dirHandle.name,
+      permissionState: 'prompt'
+    };
+  }
+};
+
+/**
+ * Individua e valida il file di backup PIÙ RECENTE nella cartella di backup già configurata da MagiClass
+ * (senza creare alcuna nuova cartella o percorso alternativo).
+ * Scarta automaticamente eventuali file corrotti, incompleti o manomessi e passa al successivo più recente.
+ */
+export const findLatestValidBackupInSavedDirectory = async (
+  options?: { requestPermission?: boolean; directoryHandleOverride?: FileSystemDirectoryHandle }
+): Promise<LatestBackupDiscoveryResult> => {
+  const dirHandle = options?.directoryHandleOverride || (await getSavedDirectoryHandle());
+
+  if (!options?.directoryHandleOverride && !isFileSystemAccessSupported()) {
+    return {
+      status: 'unsupported',
+      message: 'Questo browser non supporta l\'accesso diretto alla cartella di backup locale.'
+    };
+  }
+
+  if (!dirHandle) {
+    return {
+      status: 'no_folder',
+      message: 'Nessuna cartella di backup configurata in MagiClass.'
+    };
+  }
+
+  const folderName = dirHandle.name;
+
+  try {
+    // @ts-ignore
+    let perm = typeof dirHandle.queryPermission === 'function'
+      ? await (dirHandle as any).queryPermission({ mode: 'read' })
+      : 'granted';
+
+    if (perm !== 'granted') {
+      if (!options?.requestPermission) {
+        return {
+          status: 'needs_permission',
+          folderName,
+          message: `Autorizza l'accesso alla cartella "${folderName}" per leggere l'ultimo backup disponibile.`
+        };
+      }
+      // @ts-ignore
+      perm = typeof dirHandle.requestPermission === 'function'
+        ? await (dirHandle as any).requestPermission({ mode: 'read' })
+        : 'denied';
+      if (perm !== 'granted') {
+        return {
+          status: 'needs_permission',
+          folderName,
+          message: `Permesso di lettura non concesso per la cartella "${folderName}".`
+        };
+      }
+    }
+  } catch {
+    return {
+      status: 'needs_permission',
+      folderName,
+      message: `Impossibile verificare il permesso per la cartella "${folderName}".`
+    };
+  }
+
+  const candidates: Array<{
+    name: string;
+    file: File;
+    isStandardName: boolean;
+    parsedNameTs: number;
+    lastModified: number;
+  }> = [];
+
+  try {
+    // @ts-ignore
+    for await (const entry of dirHandle.values()) {
+      if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.json')) {
+        try {
+          const file: File = await entry.getFile();
+          if (file.size > 0) {
+            candidates.push({
+              name: file.name,
+              file,
+              isStandardName: isStandardMagiClassBackupFileName(file.name),
+              parsedNameTs: parseBackupFileNameTimestampMs(file.name),
+              lastModified: file.lastModified || 0
+            });
+          }
+        } catch {
+          // Ignora file temporanei non leggibili
+        }
+      }
+    }
+  } catch (err: any) {
+    if (err?.name === 'NotFoundError') {
+      return {
+        status: 'folder_unavailable',
+        folderName,
+        message: `La cartella "${folderName}" non è più presente sul disco.`
+      };
+    }
+    return {
+      status: 'needs_permission',
+      folderName,
+      message: `Impossibile leggere il contenuto della cartella "${folderName}": ${err?.message || String(err)}`
+    };
+  }
+
+  if (candidates.length === 0) {
+    return {
+      status: 'no_valid_backup',
+      folderName,
+      message: `Nessun file di backup (.json) trovato nella cartella "${folderName}".`
+    };
+  }
+
+  // Ordina dando priorità ai file conformi alla convenzione MagiClass, dal più recente al più vecchio
+  candidates.sort((a, b) => {
+    if (a.isStandardName !== b.isStandardName) return a.isStandardName ? -1 : 1;
+    const tsA = Math.max(a.parsedNameTs, a.lastModified);
+    const tsB = Math.max(b.parsedNameTs, b.lastModified);
+    if (tsB !== tsA) return tsB - tsA;
+    if (b.lastModified !== a.lastModified) return b.lastModified - a.lastModified;
+    return b.name.localeCompare(a.name);
+  });
+
+  const skippedInvalidFiles: string[] = [];
+
+  for (const candidate of candidates) {
+    try {
+      const text = await candidate.file.text();
+      if (!text || text.trim().length < 20) {
+        skippedInvalidFiles.push(candidate.name);
+        continue;
+      }
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        skippedInvalidFiles.push(candidate.name);
+        continue;
+      }
+
+      // Verifica versione schema supportata
+      const rawSchema = typeof parsed.schemaVersion === 'string' ? parsed.schemaVersion.trim() : '1.0';
+      const majorMatch = rawSchema.match(/^(\d+)/);
+      const majorNum = majorMatch ? parseInt(majorMatch[1], 10) : 1;
+      if (majorNum > MAX_SUPPORTED_SCHEMA_MAJOR) {
+        skippedInvalidFiles.push(candidate.name);
+        continue;
+      }
+
+      // Verifica struttura minima MagiClass
+      const hasValidStructure =
+        Array.isArray(parsed.schedule) ||
+        Array.isArray(parsed.schoolYears) ||
+        Array.isArray(parsed.lessonNotes);
+      if (!hasValidStructure) {
+        skippedInvalidFiles.push(candidate.name);
+        continue;
+      }
+
+      // Verifica integrità SHA-256 se presente
+      let integrityStatus: 'verified' | 'legacy_unverified' = 'legacy_unverified';
+      if (typeof parsed.integrityChecksum === 'string' && parsed.integrityChecksum.trim().length > 0) {
+        const expected = parsed.integrityChecksum.trim().toLowerCase();
+        const computed = (await computeBackupChecksum(parsed)).toLowerCase();
+        if (computed !== expected) {
+          skippedInvalidFiles.push(candidate.name);
+          continue;
+        }
+        integrityStatus = 'verified';
+      }
+
+      const rawTs =
+        parsed.exportedAt ||
+        parsed.createdAt ||
+        (candidate.parsedNameTs > 0 ? new Date(candidate.parsedNameTs).toISOString() : null) ||
+        (candidate.lastModified > 0 ? new Date(candidate.lastModified).toISOString() : null);
+
+      return {
+        status: 'found',
+        folderName,
+        fileName: candidate.name,
+        size: candidate.file.size,
+        lastModified: candidate.lastModified,
+        backupTimestamp: typeof rawTs === 'string' ? rawTs : null,
+        backupJson: parsed,
+        integrityStatus,
+        schemaVersion: rawSchema,
+        skippedInvalidFiles
+      };
+    } catch {
+      skippedInvalidFiles.push(candidate.name);
+    }
+  }
+
+  return {
+    status: 'no_valid_backup',
+    folderName,
+    skippedInvalidFiles,
+    message: `Nessun file di backup valido e integro trovato nella cartella "${folderName}".`
+  };
+};
+
+/**
  * Seleziona e memorizza la cartella di backup desiderata dall'utente sul disco locale
  */
 export const configureBackupDirectory = async (): Promise<string | null> => {
@@ -608,7 +912,9 @@ export const exportBackupToDevice = async (
         }
       } catch (err: any) {
         console.warn('Impossibile scrivere nella cartella memorizzata, fallback:', err);
-        await clearSavedDirectoryHandle();
+        if (err?.name === 'NotFoundError') {
+          await clearSavedDirectoryHandle();
+        }
       }
     }
   }
@@ -724,14 +1030,14 @@ export const saveQuickBackupToLocalFolder = async (
   const folderName = dirHandle.name;
 
   // Verifica / rinnovo permesso di scrittura sulla cartella memorizzata
+  // NOTA: NON cancellare l'handle salvato se il browser richiede solo la riconferma del permesso!
   const hasPermission = await ensureDirectoryPermission(dirHandle, 'readwrite');
   if (!hasPermission) {
-    await clearSavedDirectoryHandle();
     return {
       status: 'permission_revoked',
       fileName,
       folderName,
-      message: `Permesso revocato o negato per la cartella "${folderName}". Scegli di nuovo la cartella di backup.`
+      message: `Permesso di scrittura non concesso per la cartella "${folderName}". Clicca nuovamente o scegli la cartella di backup.`
     };
   }
 
@@ -761,18 +1067,25 @@ export const saveQuickBackupToLocalFolder = async (
     };
   } catch (err: any) {
     const errName = err?.name || '';
-    if (
-      errName === 'NotFoundError' ||
-      errName === 'NotAllowedError' ||
-      errName === 'InvalidStateError' ||
-      errName === 'SecurityError'
-    ) {
+    if (errName === 'NotFoundError') {
       await clearSavedDirectoryHandle();
       return {
         status: 'folder_unavailable',
         fileName,
         folderName,
-        message: `La cartella "${folderName}" non è più disponibile o il permesso è stato revocato (${err?.message || errName}). Scegli di nuovo la cartella di backup.`
+        message: `La cartella "${folderName}" non è più presente sul disco (${err?.message || errName}). Scegli di nuovo la cartella di backup.`
+      };
+    }
+    if (
+      errName === 'NotAllowedError' ||
+      errName === 'InvalidStateError' ||
+      errName === 'SecurityError'
+    ) {
+      return {
+        status: 'permission_revoked',
+        fileName,
+        folderName,
+        message: `Permesso negato o revocato per la cartella "${folderName}" (${err?.message || errName}). Riconferma o scegli di nuovo la cartella.`
       };
     }
     return {

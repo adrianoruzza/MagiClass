@@ -59,6 +59,12 @@ interface BackupModalProps {
     navigateToRestoredYear?: boolean,
     fileName?: string
   ) => Promise<{ stats: any; restoredYearLabel: string }>;
+  onRecoverLatestFromFolder?: () => Promise<{
+    ok: boolean;
+    fileName?: string;
+    folderName?: string;
+    message: string;
+  }>;
   onRollbackToSnapshot?: (snapshotId: string) => Promise<boolean>;
   getBackupPayload?: () => any;
   schoolYears?: SchoolYear[];
@@ -73,6 +79,7 @@ const BackupModal: React.FC<BackupModalProps> = ({
   onBack,
   onExportTasks,
   onSelectiveRestore,
+  onRecoverLatestFromFolder,
   onRollbackToSnapshot,
   getBackupPayload,
   schoolYears = [],
@@ -132,6 +139,8 @@ const BackupModal: React.FC<BackupModalProps> = ({
   const [latestSnapshot, setLatestSnapshot] = useState<LocalSnapshotRecord | null>(null);
   const [isRollingBack, setIsRollingBack] = useState<boolean>(false);
   const [rollbackMessage, setRollbackMessage] = useState<string | null>(null);
+  const [isRecoveringLatest, setIsRecoveringLatest] = useState<boolean>(false);
+  const [latestRecoveryFeedback, setLatestRecoveryFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   const supportsFSA = useMemo(() => isFileSystemAccessSupported(), []);
 
@@ -173,6 +182,7 @@ const BackupModal: React.FC<BackupModalProps> = ({
       setShowFolderBackups(false);
       setFolderListError(null);
       setRollbackMessage(null);
+      setLatestRecoveryFeedback(null);
       checkSavedFolder();
       checkLatestSnapshot();
     }
@@ -386,6 +396,28 @@ const BackupModal: React.FC<BackupModalProps> = ({
       setRollbackMessage(`Impossibile eseguire il rollback: ${err?.message || 'errore interno.'}`);
     } finally {
       setIsRollingBack(false);
+    }
+  };
+
+  const handleAutoRecoverLatest = async () => {
+    if (!onRecoverLatestFromFolder || isRecoveringLatest) return;
+    setIsRecoveringLatest(true);
+    setLatestRecoveryFeedback(null);
+    setFolderListError(null);
+    try {
+      const res = await onRecoverLatestFromFolder();
+      setLatestRecoveryFeedback({ ok: res.ok, message: res.message });
+      if (res.ok) {
+        await checkSavedFolder();
+        await checkLatestSnapshot();
+      }
+    } catch (err: any) {
+      setLatestRecoveryFeedback({
+        ok: false,
+        message: err?.message || 'Errore durante il recupero dell\'ultimo backup.'
+      });
+    } finally {
+      setIsRecoveringLatest(false);
     }
   };
 
@@ -784,6 +816,30 @@ const BackupModal: React.FC<BackupModalProps> = ({
               </div>
 
               <div className="space-y-2">
+                {supportsFSA && onRecoverLatestFromFolder && (
+                  <button
+                    onClick={handleAutoRecoverLatest}
+                    disabled={isRecoveringLatest}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-400 text-white font-bold py-3 rounded-xl transition-all shadow-md shadow-emerald-200 flex items-center justify-center gap-2 magi-press text-sm"
+                  >
+                    {isRecoveringLatest ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Ricerca e recupero ultimo backup...</span>
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>
+                          {savedFolderName
+                            ? `Recupera ultimo backup da "${savedFolderName}"`
+                            : 'Recupera automaticamente l\'ultimo backup dalla cartella'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )}
+
                 <button
                   onClick={() => fileInputRef.current?.click()}
                   className="w-full bg-amber-500 hover:bg-amber-600 text-white font-bold py-3 rounded-xl transition-all shadow-md shadow-amber-200 flex items-center justify-center gap-2 magi-press text-sm"
@@ -816,6 +872,23 @@ const BackupModal: React.FC<BackupModalProps> = ({
                   </button>
                 )}
               </div>
+
+              {latestRecoveryFeedback && (
+                <div
+                  className={`rounded-xl p-3 text-xs flex items-start gap-2 animate-magi-fade border ${
+                    latestRecoveryFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                      : 'bg-amber-50 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  {latestRecoveryFeedback.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  )}
+                  <span className="font-medium leading-relaxed">{latestRecoveryFeedback.message}</span>
+                </div>
+              )}
 
               {folderListError && (
                 <div className="bg-rose-50 border border-rose-200 rounded-xl p-2.5 text-rose-900 text-xs flex items-start gap-2">

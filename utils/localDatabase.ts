@@ -24,6 +24,9 @@ const UI_SESSION_KEY = 'last_ui_session';
 const MAX_SNAPSHOTS = 5;
 
 export const LOCAL_MIRROR_META_KEY = 'magiclass_local_mirror_meta_v1';
+export const ATOMIC_STATE_LS_KEY = 'magiclass_atomic_state_v2';
+const CROSS_TAB_CHANNEL_NAME = 'magiclass_local_sync_v1';
+const TAB_INSTANCE_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
 const LEGACY_CLOUD_DB_NAME = 'magiclass_secure_vault';
 
@@ -73,6 +76,10 @@ export interface LocalMirrorMeta {
   contentHash: string;
 }
 
+export interface AtomicLocalMirrorEnvelope extends LocalMirrorMeta {
+  data: LocalAppState;
+}
+
 export interface LocalSnapshotRecord {
   id: string;
   createdAt: string;
@@ -86,6 +93,7 @@ export interface LocalDbInitResult {
   record: StoredStateRecord | null;
   migratedFromLocalStorage: boolean;
   recoveredNewerMirror?: boolean;
+  isFreshOrEmptyDatabase?: boolean;
   storageEngine: 'indexeddb' | 'localstorage_fallback';
   warningMessage?: string;
 }
@@ -209,8 +217,167 @@ export const readMirrorMetaFromLocalStorage = (): LocalMirrorMeta | null => {
   }
 };
 
+export const readAtomicMirrorFromLocalStorage = (): AtomicLocalMirrorEnvelope | null => {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = safeParseJson<AtomicLocalMirrorEnvelope>(localStorage.getItem(ATOMIC_STATE_LS_KEY));
+    if (
+      !raw ||
+      !raw.data ||
+      typeof raw.data !== 'object' ||
+      typeof raw.updatedAtMs !== 'number' ||
+      !Number.isFinite(raw.updatedAtMs) ||
+      typeof raw.revision !== 'number' ||
+      typeof raw.contentHash !== 'string'
+    ) {
+      return null;
+    }
+    const verifiedHash = computeStateContentHash(raw.data);
+    if (verifiedHash !== raw.contentHash) {
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+};
+
+export const computeUserDataRichnessScore = (state: Partial<LocalAppState> | null | undefined): number => {
+  if (!state) return 0;
+  const notesCount = Array.isArray(state.lessonNotes) ? state.lessonNotes.length : 0;
+  const templatesCount = Array.isArray(state.taskTemplates) ? state.taskTemplates.length : 0;
+  const specialDaysCount = Array.isArray(state.specialDays) ? state.specialDays.length : 0;
+  const closuresCount = Array.isArray(state.schoolClosures) ? state.schoolClosures.length : 0;
+  const provisionalCount = Array.isArray(state.provisionalPeriods) ? state.provisionalPeriods.length : 0;
+  const linkedCount = Array.isArray(state.linkedSubjectGroups) ? state.linkedSubjectGroups.length : 0;
+  const scheduleCount = Array.isArray(state.schedule) ? state.schedule.length : 0;
+  const yearsCount = Array.isArray(state.schoolYears) ? state.schoolYears.length : 0;
+  const studentsCount = Array.isArray(state.classes)
+    ? state.classes.reduce((acc, c) => acc + (Array.isArray(c.students) ? c.students.length : 0), 0)
+    : 0;
+  return (
+    notesCount * 20 +
+    templatesCount * 10 +
+    studentsCount * 5 +
+    specialDaysCount * 5 +
+    closuresCount * 5 +
+    provisionalCount * 10 +
+    linkedCount * 5 +
+    Math.max(0, yearsCount - 1) * 15 +
+    scheduleCount
+  );
+};
+
+export const isLikelyDefaultEmptyState = (state: Partial<LocalAppState> | null | undefined): boolean => {
+  if (!state) return true;
+  const notesCount = Array.isArray(state.lessonNotes) ? state.lessonNotes.length : 0;
+  const templatesCount = Array.isArray(state.taskTemplates) ? state.taskTemplates.length : 0;
+  const specialDaysCount = Array.isArray(state.specialDays) ? state.specialDays.length : 0;
+  const closuresCount = Array.isArray(state.schoolClosures) ? state.schoolClosures.length : 0;
+  const provisionalCount = Array.isArray(state.provisionalPeriods) ? state.provisionalPeriods.length : 0;
+  const linkedCount = Array.isArray(state.linkedSubjectGroups) ? state.linkedSubjectGroups.length : 0;
+  const yearsCount = Array.isArray(state.schoolYears) ? state.schoolYears.length : 0;
+  const studentsCount = Array.isArray(state.classes)
+    ? state.classes.reduce((acc, c) => acc + (Array.isArray(c.students) ? c.students.length : 0), 0)
+    : 0;
+  const hasCustomTimeSettings = Boolean(state.timeSettingsUpdatedAt);
+
+  return (
+    notesCount === 0 &&
+    templatesCount === 0 &&
+    specialDaysCount === 0 &&
+    closuresCount === 0 &&
+    provisionalCount === 0 &&
+    linkedCount === 0 &&
+    studentsCount === 0 &&
+    yearsCount <= 1 &&
+    !hasCustomTimeSettings
+  );
+};
+
 const writeMirrorMetaToLocalStorage = (meta: LocalMirrorMeta): { ok: boolean; quotaExceeded?: boolean } => {
   return safeSetLocalStorageItem(LOCAL_MIRROR_META_KEY, JSON.stringify(meta));
+};
+
+const writeAtomicMirrorToLocalStorage = (
+  state: LocalAppState,
+  meta: LocalMirrorMeta
+): { ok: boolean; quotaExceeded?: boolean } => {
+  const envelope: AtomicLocalMirrorEnvelope = {
+    ...meta,
+    data: state
+  };
+  return safeSetLocalStorageItem(ATOMIC_STATE_LS_KEY, JSON.stringify(envelope));
+};
+
+const broadcastLocalStateSaved = (meta: LocalMirrorMeta): void => {
+  try {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel(CROSS_TAB_CHANNEL_NAME);
+    ch.postMessage({
+      type: 'state_saved',
+      senderId: TAB_INSTANCE_ID,
+      revision: meta.revision,
+      updatedAtMs: meta.updatedAtMs,
+      contentHash: meta.contentHash
+    });
+    ch.close();
+  } catch {
+    // ignore in environments without BroadcastChannel
+  }
+};
+
+export const subscribeToCrossTabStateUpdates = (
+  onRemoteStateUpdate: (record: StoredStateRecord) => void
+): (() => void) => {
+  if (typeof BroadcastChannel === 'undefined') {
+    return () => {};
+  }
+  let ch: BroadcastChannel | null = null;
+  try {
+    ch = new BroadcastChannel(CROSS_TAB_CHANNEL_NAME);
+    ch.onmessage = async (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || msg.type !== 'state_saved' || msg.senderId === TAB_INSTANCE_ID) return;
+      try {
+        if (isIndexedDBAvailable()) {
+          const db = await openLocalDatabase();
+          const latest = await readPrimaryStateFromDb(db);
+          if (latest && latest.data) {
+            lastKnownRevision = Math.max(lastKnownRevision, latest.revision || 0);
+            lastMonotonicTimestampMs = Math.max(lastMonotonicTimestampMs, getRecordTimestampMs(latest));
+            onRemoteStateUpdate(latest);
+            return;
+          }
+        }
+        const atomic = readAtomicMirrorFromLocalStorage();
+        if (atomic && atomic.data) {
+          lastKnownRevision = Math.max(lastKnownRevision, atomic.revision || 0);
+          lastMonotonicTimestampMs = Math.max(lastMonotonicTimestampMs, atomic.updatedAtMs || 0);
+          onRemoteStateUpdate({
+            id: PRIMARY_STATE_KEY,
+            schemaVersion: atomic.schemaVersion,
+            revision: atomic.revision,
+            updatedAt: atomic.updatedAt,
+            updatedAtMs: atomic.updatedAtMs,
+            contentHash: atomic.contentHash,
+            data: atomic.data
+          });
+        }
+      } catch {
+        // ignore cross-tab refresh error
+      }
+    };
+  } catch {
+    return () => {};
+  }
+  return () => {
+    try {
+      ch?.close();
+    } catch {
+      // ignore
+    }
+  };
 };
 
 /**
@@ -346,20 +513,31 @@ export const readLegacyLocalStorageState = (): Partial<LocalAppState> | null => 
 };
 
 /**
- * Specchia in modo sincrono i dati essenziali in localStorage come copia secondaria immediata
- * per proteggere da chiusure improvvise del browser prima del completamento della transazione IndexedDB.
+ * Specchia in modo sincrono e ATOMICO lo stato completo in localStorage (chiave singola `magiclass_atomic_state_v2`)
+ * più copia di compatibilità nelle chiavi storiche `techdraw_*`.
+ * Garantisce protezione istantanea contro chiusure improvvise del browser prima del commit IndexedDB
+ * ed elimina il rischio di scritture parziali o disallineamenti di hash tra chiavi multiple.
  */
 export const mirrorStateToLocalStorage = (
   state: Partial<LocalAppState>,
   meta?: LocalMirrorMeta
-): { ok: boolean; quotaExceeded?: boolean } => {
-  let allOk = true;
+): { ok: boolean; atomicOk?: boolean; quotaExceeded?: boolean } => {
+  let atomicOk = false;
   let quotaHit = false;
 
+  // 1. Scrittura ATOMICA primaria su chiave unica (impossibile da corrompere parzialmente)
+  if (meta && state.schedule !== undefined && state.lessonNotes !== undefined) {
+    const atomicRes = writeAtomicMirrorToLocalStorage(state as LocalAppState, meta);
+    atomicOk = atomicRes.ok;
+    if (atomicRes.quotaExceeded) quotaHit = true;
+  }
+
+  // 2. Scrittura secondaria di compatibilità nelle chiavi legacy `techdraw_*`
+  let legacyAllOk = true;
   const writeKey = (key: string, val: string) => {
     const res = safeSetLocalStorageItem(key, val);
     if (!res.ok) {
-      allOk = false;
+      legacyAllOk = false;
       if (res.quotaExceeded) quotaHit = true;
     }
   };
@@ -382,18 +560,28 @@ export const mirrorStateToLocalStorage = (
   if (state.semesterSplitDate !== undefined) writeKey('techdraw_semester_split', state.semesterSplitDate);
   if (state.isSixDayWeek !== undefined) writeKey('techdraw_is_six_day', String(state.isSixDayWeek));
   if (state.maxHours !== undefined) writeKey('techdraw_max_hours', String(state.maxHours));
-  if (state.timeSettingsUpdatedAt !== undefined) writeKey('magiclass_time_settings_updated_at', state.timeSettingsUpdatedAt);
+  if (state.timeSettingsUpdatedAt !== undefined) {
+    writeKey('magiclass_time_settings_updated_at', state.timeSettingsUpdatedAt);
+  } else {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('magiclass_time_settings_updated_at');
+      }
+    } catch {
+      // ignore
+    }
+  }
 
-  // Scrive i metadati di versione SOLO se tutte le chiavi sono state salvate senza errori
-  if (meta && allOk) {
+  // Scrive i metadati di versione legacy se tutte le chiavi legacy sono state salvate senza errori
+  if (meta && legacyAllOk) {
     const metaRes = writeMirrorMetaToLocalStorage(meta);
     if (!metaRes.ok) {
-      allOk = false;
+      legacyAllOk = false;
       if (metaRes.quotaExceeded) quotaHit = true;
     }
   }
 
-  return { ok: allOk, quotaExceeded: quotaHit };
+  return { ok: atomicOk || legacyAllOk, atomicOk, quotaExceeded: quotaHit };
 };
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -669,24 +857,30 @@ export const initAndLoadLocalDatabase = async (
   cleanupLegacyCloudArtifacts();
   void requestPersistentStorageBestEffort();
 
+  const atomicMirror = readAtomicMirrorFromLocalStorage();
+  const mirrorMeta = readMirrorMetaFromLocalStorage();
+  const legacyPartial = readLegacyLocalStorageState();
+
   if (!isIndexedDBAvailable()) {
-    const legacy = readLegacyLocalStorageState();
-    const fallbackData: LocalAppState = {
-      ...currentHydratedDefaults,
-      ...(legacy || {})
-    };
-    const mirrorMeta = readMirrorMetaFromLocalStorage();
+    const fallbackData: LocalAppState = atomicMirror
+      ? atomicMirror.data
+      : {
+          ...currentHydratedDefaults,
+          ...(legacyPartial || {})
+        };
+    const metaSource = atomicMirror || mirrorMeta;
     return {
       record: {
         id: PRIMARY_STATE_KEY,
         schemaVersion: LOCAL_DB_SCHEMA_VERSION,
-        revision: mirrorMeta?.revision || 1,
-        updatedAt: mirrorMeta?.updatedAt || new Date().toISOString(),
-        updatedAtMs: mirrorMeta?.updatedAtMs || Date.now(),
-        contentHash: mirrorMeta?.contentHash || computeStateContentHash(fallbackData),
+        revision: metaSource?.revision || 1,
+        updatedAt: metaSource?.updatedAt || new Date().toISOString(),
+        updatedAtMs: metaSource?.updatedAtMs || Date.now(),
+        contentHash: metaSource?.contentHash || computeStateContentHash(fallbackData),
         data: fallbackData
       },
       migratedFromLocalStorage: false,
+      isFreshOrEmptyDatabase: !atomicMirror && !legacyPartial && isLikelyDefaultEmptyState(fallbackData),
       storageEngine: 'localstorage_fallback',
       warningMessage: 'IndexedDB non disponibile: utilizzo archiviazione locale compatibile (localStorage).'
     };
@@ -695,28 +889,27 @@ export const initAndLoadLocalDatabase = async (
   try {
     const db = await openLocalDatabase();
     const existingRecord = await readPrimaryStateFromDb(db);
-    const mirrorMeta = readMirrorMetaFromLocalStorage();
-    const legacyPartial = readLegacyLocalStorageState();
 
     if (existingRecord && existingRecord.data) {
       const idbTs = getRecordTimestampMs(existingRecord);
+      const idbRev = existingRecord.revision || 0;
       const idbHash = existingRecord.contentHash || computeStateContentHash(existingRecord.data);
-      lastKnownRevision = Math.max(lastKnownRevision, existingRecord.revision || 0);
+      const idbIsEmpty = isLikelyDefaultEmptyState(existingRecord.data);
+      lastKnownRevision = Math.max(lastKnownRevision, idbRev);
       lastMonotonicTimestampMs = Math.max(lastMonotonicTimestampMs, idbTs);
 
-      // Controllo integrità anti-perdita: se lo specchio sincrono in localStorage contiene
-      // una scrittura verificata PIÙ RECENTE di IndexedDB (es. chiusura improvvisa durante transazione IDB),
-      // recupera quei dati e li consolida subito in IndexedDB invece di sovrascriverli con il vecchio record!
-      if (mirrorMeta && legacyPartial && mirrorMeta.updatedAtMs > idbTs) {
-        const candidateMirrorState: LocalAppState = {
-          ...existingRecord.data,
-          ...legacyPartial
-        };
-        const computedMirrorHash = computeStateContentHash(candidateMirrorState);
+      // 1. Priorità massima: controllo specchio ATOMICO (`magiclass_atomic_state_v2`)
+      // Immune da desincronizzazioni su 19 chiavi separate o su `magiclass_time_settings_updated_at`.
+      if (atomicMirror && atomicMirror.data) {
+        const atomicIsNewer =
+          atomicMirror.updatedAtMs > idbTs ||
+          (atomicMirror.updatedAtMs === idbTs && atomicMirror.revision > idbRev);
+        const atomicRecoversWipedIdb =
+          idbIsEmpty && !isLikelyDefaultEmptyState(atomicMirror.data);
 
-        if (computedMirrorHash === mirrorMeta.contentHash && computedMirrorHash !== idbHash) {
-          const recoveredRev = Math.max(existingRecord.revision || 0, mirrorMeta.revision || 0) + 1;
-          const recoveredTs = nextMonotonicTimestampMs(mirrorMeta.updatedAtMs);
+        if ((atomicIsNewer || atomicRecoversWipedIdb) && atomicMirror.contentHash !== idbHash) {
+          const recoveredRev = Math.max(idbRev, atomicMirror.revision || 0) + 1;
+          const recoveredTs = nextMonotonicTimestampMs(Math.max(idbTs, atomicMirror.updatedAtMs));
           const recoveredIso = new Date(recoveredTs).toISOString();
           const recoveredRecord: StoredStateRecord = {
             id: PRIMARY_STATE_KEY,
@@ -724,8 +917,8 @@ export const initAndLoadLocalDatabase = async (
             revision: recoveredRev,
             updatedAt: recoveredIso,
             updatedAtMs: recoveredTs,
-            contentHash: computedMirrorHash,
-            data: candidateMirrorState
+            contentHash: atomicMirror.contentHash,
+            data: atomicMirror.data
           };
 
           await writePrimaryStateToDb(db, recoveredRecord);
@@ -737,19 +930,74 @@ export const initAndLoadLocalDatabase = async (
               revision: recoveredRev,
               updatedAt: recoveredIso,
               updatedAtMs: recoveredTs,
-              contentHash: computedMirrorHash
+              contentHash: atomicMirror.contentHash
             });
             return {
               record: verifiedRecovered,
               migratedFromLocalStorage: false,
               recoveredNewerMirror: true,
+              isFreshOrEmptyDatabase: isLikelyDefaultEmptyState(verifiedRecovered.data),
               storageEngine: 'indexeddb'
             };
           }
         }
       }
 
-      // Allinea silenziosamente lo specchio localStorage con il record autorevole di IndexedDB
+      // 2. Retrocompatibilità con lo specchio legacy v1 (`magiclass_local_mirror_meta_v1` + `techdraw_*`)
+      if (mirrorMeta && legacyPartial && (mirrorMeta.updatedAtMs > idbTs || (idbIsEmpty && !isLikelyDefaultEmptyState(legacyPartial)))) {
+        const candidateMirrorState: LocalAppState = {
+          ...existingRecord.data,
+          ...legacyPartial
+        };
+        const computedMirrorHash = computeStateContentHash(candidateMirrorState);
+
+        // Tolleranza su eventuale discrepanza del solo campo timeSettingsUpdatedAt nei vecchi mirror v1
+        const candidateWithoutTs: LocalAppState = {
+          ...candidateMirrorState,
+          timeSettingsUpdatedAt: existingRecord.data.timeSettingsUpdatedAt
+        };
+        const hashMatchesStrict = computedMirrorHash === mirrorMeta.contentHash;
+        const hashMatchesCompat = computeStateContentHash(candidateWithoutTs) === mirrorMeta.contentHash;
+
+        if ((hashMatchesStrict || hashMatchesCompat) && computedMirrorHash !== idbHash) {
+          const recoveredData = hashMatchesStrict ? candidateMirrorState : candidateWithoutTs;
+          const finalHash = computeStateContentHash(recoveredData);
+          const recoveredRev = Math.max(idbRev, mirrorMeta.revision || 0) + 1;
+          const recoveredTs = nextMonotonicTimestampMs(Math.max(idbTs, mirrorMeta.updatedAtMs));
+          const recoveredIso = new Date(recoveredTs).toISOString();
+          const recoveredRecord: StoredStateRecord = {
+            id: PRIMARY_STATE_KEY,
+            schemaVersion: LOCAL_DB_SCHEMA_VERSION,
+            revision: recoveredRev,
+            updatedAt: recoveredIso,
+            updatedAtMs: recoveredTs,
+            contentHash: finalHash,
+            data: recoveredData
+          };
+
+          await writePrimaryStateToDb(db, recoveredRecord);
+          const verifiedRecovered = await readPrimaryStateFromDb(db);
+          if (verifiedRecovered && verifiedRecovered.data) {
+            lastKnownRevision = recoveredRev;
+            mirrorStateToLocalStorage(verifiedRecovered.data, {
+              schemaVersion: LOCAL_DB_SCHEMA_VERSION,
+              revision: recoveredRev,
+              updatedAt: recoveredIso,
+              updatedAtMs: recoveredTs,
+              contentHash: finalHash
+            });
+            return {
+              record: verifiedRecovered,
+              migratedFromLocalStorage: false,
+              recoveredNewerMirror: true,
+              isFreshOrEmptyDatabase: isLikelyDefaultEmptyState(verifiedRecovered.data),
+              storageEngine: 'indexeddb'
+            };
+          }
+        }
+      }
+
+      // Allinea silenziosamente lo specchio atomico + legacy con il record autorevole di IndexedDB
       const syncedTs = idbTs || nextMonotonicTimestampMs();
       mirrorStateToLocalStorage(existingRecord.data, {
         schemaVersion: LOCAL_DB_SCHEMA_VERSION,
@@ -762,28 +1010,32 @@ export const initAndLoadLocalDatabase = async (
       return {
         record: existingRecord,
         migratedFromLocalStorage: false,
+        isFreshOrEmptyDatabase: idbIsEmpty,
         storageEngine: 'indexeddb'
       };
     }
 
-    // IndexedDB vuoto: verifica presenza dati legacy in localStorage e migra in modo verificato
-    const mergedInitialState: LocalAppState = {
-      ...currentHydratedDefaults,
-      ...(legacyPartial || {})
-    };
+    // IndexedDB vuoto: recupera prima dallo specchio atomico, poi da localStorage legacy, infine dai default
+    const hasRecoverableLsData = Boolean(atomicMirror?.data || legacyPartial);
+    const mergedInitialState: LocalAppState = atomicMirror?.data
+      ? atomicMirror.data
+      : {
+          ...currentHydratedDefaults,
+          ...(legacyPartial || {})
+        };
 
-    if (legacyPartial) {
+    if (hasRecoverableLsData) {
       await createLocalSnapshot(
         mergedInitialState,
         'pre_migration',
-        'Snapshot automatico pre-migrazione da localStorage'
+        'Snapshot automatico pre-migrazione da archivio locale'
       );
     }
 
-    const nowMs = nextMonotonicTimestampMs(mirrorMeta?.updatedAtMs || 0);
+    const nowMs = nextMonotonicTimestampMs(atomicMirror?.updatedAtMs || mirrorMeta?.updatedAtMs || 0);
     const nowIso = new Date(nowMs).toISOString();
     const contentHash = computeStateContentHash(mergedInitialState);
-    const initialRev = Math.max(1, mirrorMeta?.revision || 1);
+    const initialRev = Math.max(1, atomicMirror?.revision || mirrorMeta?.revision || 1);
     const initialRecord: StoredStateRecord = {
       id: PRIMARY_STATE_KEY,
       schemaVersion: LOCAL_DB_SCHEMA_VERSION,
@@ -813,30 +1065,35 @@ export const initAndLoadLocalDatabase = async (
 
     return {
       record: verified,
-      migratedFromLocalStorage: Boolean(legacyPartial),
+      migratedFromLocalStorage: hasRecoverableLsData,
+      recoveredNewerMirror: Boolean(atomicMirror?.data),
+      isFreshOrEmptyDatabase: !hasRecoverableLsData || isLikelyDefaultEmptyState(verified.data),
       storageEngine: 'indexeddb'
     };
   } catch (err: any) {
     console.warn('Fallback a localStorage per errore inizializzazione IndexedDB:', err);
-    const legacy = readLegacyLocalStorageState();
-    const fallbackData: LocalAppState = {
-      ...currentHydratedDefaults,
-      ...(legacy || {})
-    };
-    const mirrorMeta = readMirrorMetaFromLocalStorage();
+    const fallbackData: LocalAppState = atomicMirror?.data
+      ? atomicMirror.data
+      : {
+          ...currentHydratedDefaults,
+          ...(legacyPartial || {})
+        };
+    const metaSource = atomicMirror || mirrorMeta;
+    const hasAnyFallbackData = Boolean(atomicMirror?.data || legacyPartial);
     return {
-      record: legacy
+      record: hasAnyFallbackData
         ? {
             id: PRIMARY_STATE_KEY,
             schemaVersion: LOCAL_DB_SCHEMA_VERSION,
-            revision: mirrorMeta?.revision || 1,
-            updatedAt: mirrorMeta?.updatedAt || new Date().toISOString(),
-            updatedAtMs: mirrorMeta?.updatedAtMs || Date.now(),
-            contentHash: mirrorMeta?.contentHash || computeStateContentHash(fallbackData),
+            revision: metaSource?.revision || 1,
+            updatedAt: metaSource?.updatedAt || new Date().toISOString(),
+            updatedAtMs: metaSource?.updatedAtMs || Date.now(),
+            contentHash: metaSource?.contentHash || computeStateContentHash(fallbackData),
             data: fallbackData
           }
         : null,
       migratedFromLocalStorage: false,
+      isFreshOrEmptyDatabase: !hasAnyFallbackData || isLikelyDefaultEmptyState(fallbackData),
       storageEngine: 'localstorage_fallback',
       warningMessage: err?.message || 'Database IndexedDB temporaneamente non accessibile: attivo salvataggio locale compatibile.'
     };
@@ -990,13 +1247,17 @@ export const saveAppStateToLocalDb = (state: LocalAppState): Promise<LocalDbWrit
         };
       }
 
-      // Allinea la revisione finale nello specchio se incrementata rispetto a plannedRevision
+      // Allinea la revisione finale nello specchio atomico e legacy se incrementata rispetto a plannedRevision
+      const finalMeta: LocalMirrorMeta = {
+        ...mirrorMeta,
+        revision: nextRevision
+      };
       if (nextRevision !== plannedRevision && lsResult.ok) {
-        writeMirrorMetaToLocalStorage({
-          ...mirrorMeta,
-          revision: nextRevision
-        });
+        writeAtomicMirrorToLocalStorage(clonedState, finalMeta);
+        writeMirrorMetaToLocalStorage(finalMeta);
       }
+
+      broadcastLocalStateSaved(finalMeta);
 
       return {
         ok: true,
