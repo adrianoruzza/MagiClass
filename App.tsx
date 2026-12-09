@@ -55,6 +55,8 @@ import {
   safeSetLocalStorageItem,
   readAtomicMirrorFromLocalStorage,
   subscribeToCrossTabStateUpdates,
+  computeStateContentHash,
+  hasUnsavedLocalChanges,
   computeUserDataRichnessScore,
   isLikelyDefaultEmptyState
 } from './utils/localDatabase';
@@ -669,10 +671,17 @@ const App: React.FC = () => {
   const [isAutoRecoveringBackup, setIsAutoRecoveringBackup] = useState(false);
   const [isQuickRestoreLoading, setIsQuickRestoreLoading] = useState(false);
   const [quickRestoreModalState, setQuickRestoreModalState] = useState<QuickRestoreModalState | null>(null);
+  const [hasUnsavedDraftEdits, setHasUnsavedDraftEdits] = useState(false);
+  const [uiPrefsPersistence, setUiPrefsPersistence] = useState<{ pending: boolean; error: boolean }>({
+    pending: false,
+    error: false
+  });
 
   const isHydratingFromDbRef = useRef(false);
   const isLocalDbReadyRef = useRef(false);
   const lastSavedStateSnapshotRef = useRef<string>('');
+  const latestDesiredHashRef = useRef<string | null>(null);
+  const confirmedPersistedHashRef = useRef<string | null>(null);
   const lastStorageErrorToastRef = useRef<number>(0);
   const pendingWritesCountRef = useRef<number>(0);
   const latestAppStateRef = useRef<LocalAppState | null>(null);
@@ -737,7 +746,9 @@ const App: React.FC = () => {
   }, []);
 
   const commitLocalStateSave = useCallback((stateToSave: LocalAppState) => {
+    const desiredHash = computeStateContentHash(stateToSave);
     latestAppStateRef.current = stateToSave;
+    latestDesiredHashRef.current = desiredHash;
     lastSavedStateSnapshotRef.current = computeStateSnapshotFromLocalState(stateToSave);
 
     pendingWritesCountRef.current += 1;
@@ -745,6 +756,9 @@ const App: React.FC = () => {
       ...prev,
       phase: 'saving',
       pendingWrites: pendingWritesCountRef.current,
+      latestContentHash: desiredHash,
+      persistedContentHash: confirmedPersistedHashRef.current,
+      hasUnsavedChanges: true,
       errorMessage: undefined
     }));
 
@@ -752,10 +766,17 @@ const App: React.FC = () => {
       .then((res) => {
         pendingWritesCountRef.current = Math.max(0, pendingWritesCountRef.current - 1);
         if (res.superseded) {
+          const allSynced =
+            pendingWritesCountRef.current === 0 &&
+            confirmedPersistedHashRef.current !== null &&
+            confirmedPersistedHashRef.current === latestDesiredHashRef.current;
           setPersistenceStatus((prev) => ({
             ...prev,
-            phase: pendingWritesCountRef.current > 0 ? 'saving' : prev.phase,
-            pendingWrites: pendingWritesCountRef.current
+            phase: pendingWritesCountRef.current > 0 ? 'saving' : allSynced ? 'saved' : prev.phase,
+            pendingWrites: pendingWritesCountRef.current,
+            latestContentHash: latestDesiredHashRef.current,
+            persistedContentHash: confirmedPersistedHashRef.current,
+            hasUnsavedChanges: !allSynced
           }));
           return;
         }
@@ -766,20 +787,33 @@ const App: React.FC = () => {
             revision: res.revision || prev.revision,
             storageEngine: res.storageEngine,
             pendingWrites: pendingWritesCountRef.current,
+            latestContentHash: latestDesiredHashRef.current,
+            persistedContentHash: confirmedPersistedHashRef.current,
+            hasUnsavedChanges: true,
             errorMessage: res.errorMessage || 'Salvataggio nel database locale non confermato.'
           }));
           reportStorageError(res.errorMessage);
           return;
         }
 
+        const confirmedHash = res.contentHash || desiredHash;
+        confirmedPersistedHashRef.current = confirmedHash;
+        const allPersisted =
+          pendingWritesCountRef.current === 0 &&
+          latestDesiredHashRef.current !== null &&
+          confirmedPersistedHashRef.current === latestDesiredHashRef.current;
+
         setPersistenceStatus((prev) => ({
           ...prev,
-          phase: pendingWritesCountRef.current === 0 ? 'saved' : 'saving',
+          phase: allPersisted ? 'saved' : 'saving',
           revision: Math.max(prev.revision, res.revision || 0),
           lastSavedAt: res.updatedAt || new Date().toISOString(),
           storageEngine: res.storageEngine,
           pendingWrites: pendingWritesCountRef.current,
-          errorMessage: undefined
+          latestContentHash: latestDesiredHashRef.current,
+          persistedContentHash: confirmedPersistedHashRef.current,
+          hasUnsavedChanges: !allPersisted,
+          errorMessage: allPersisted ? undefined : prev.errorMessage
         }));
       })
       .catch((err: any) => {
@@ -789,6 +823,9 @@ const App: React.FC = () => {
           ...prev,
           phase: 'error',
           pendingWrites: pendingWritesCountRef.current,
+          latestContentHash: latestDesiredHashRef.current,
+          persistedContentHash: confirmedPersistedHashRef.current,
+          hasUnsavedChanges: true,
           errorMessage: msg
         }));
         reportStorageError(msg);
@@ -890,21 +927,33 @@ const App: React.FC = () => {
         latestAppStateRef.current = resolvedData;
         applyLocalAppStateToReact(resolvedData, { resetHistory: true });
 
+        const resolvedHash =
+          result.record?.contentHash || computeStateContentHash(resolvedData);
+        latestDesiredHashRef.current = resolvedHash;
+
         if (result.storageEngine === 'indexeddb' && result.record) {
+          confirmedPersistedHashRef.current = resolvedHash;
           setPersistenceStatus({
             phase: 'saved',
             revision: result.record.revision || 1,
             lastSavedAt: result.record.updatedAt || new Date().toISOString(),
             storageEngine: 'indexeddb',
-            pendingWrites: 0
+            pendingWrites: 0,
+            latestContentHash: resolvedHash,
+            persistedContentHash: resolvedHash,
+            hasUnsavedChanges: false
           });
         } else {
+          confirmedPersistedHashRef.current = null;
           setPersistenceStatus({
             phase: 'error',
             revision: result.record?.revision || 0,
             lastSavedAt: result.record?.updatedAt || null,
             storageEngine: result.storageEngine,
             pendingWrites: 0,
+            latestContentHash: resolvedHash,
+            persistedContentHash: null,
+            hasUnsavedChanges: true,
             errorMessage: result.warningMessage || 'Database locale IndexedDB non disponibile.'
           });
         }
@@ -924,6 +973,9 @@ const App: React.FC = () => {
           const lastSession = await loadLastUiSession();
           if (!cancelled && lastSession) {
             applyRestoredUiSessionRef.current(lastSession, resolvedData);
+            sessionPersisterRef.current.seedPersistedState(lastSession);
+          } else if (!cancelled) {
+            sessionPersisterRef.current.seedPersistedState(buildCurrentUiSessionStateRef.current());
           }
         } catch (sessionErr) {
           console.warn('Avviso ripristino sessione UI:', sessionErr);
@@ -960,7 +1012,10 @@ const App: React.FC = () => {
       .catch(async (err) => {
         if (cancelled) return;
         console.warn('Avviso avvio database locale:', err);
+        const fallbackHash = computeStateContentHash(initialSnapshotState);
         latestAppStateRef.current = initialSnapshotState;
+        latestDesiredHashRef.current = fallbackHash;
+        confirmedPersistedHashRef.current = null;
         lastSavedStateSnapshotRef.current = computeStateSnapshotFromLocalState(initialSnapshotState);
         setPersistenceStatus({
           phase: 'error',
@@ -968,12 +1023,18 @@ const App: React.FC = () => {
           lastSavedAt: null,
           storageEngine: 'localstorage_fallback',
           pendingWrites: 0,
+          latestContentHash: fallbackHash,
+          persistedContentHash: null,
+          hasUnsavedChanges: true,
           errorMessage: err?.message || 'Errore di apertura del database locale IndexedDB.'
         });
         try {
           const lastSession = await loadLastUiSession();
           if (!cancelled && lastSession) {
             applyRestoredUiSessionRef.current(lastSession, initialSnapshotState);
+            sessionPersisterRef.current.seedPersistedState(lastSession);
+          } else if (!cancelled) {
+            sessionPersisterRef.current.seedPersistedState(buildCurrentUiSessionStateRef.current());
           }
         } catch {
           // fallback silenzioso ai valori predefiniti
@@ -998,13 +1059,19 @@ const App: React.FC = () => {
       if (!remoteRecord || !remoteRecord.data) return;
       const remoteSnap = computeStateSnapshotFromLocalState(remoteRecord.data);
       if (remoteSnap !== lastSavedStateSnapshotRef.current) {
+        const remoteHash = remoteRecord.contentHash || computeStateContentHash(remoteRecord.data);
+        latestDesiredHashRef.current = remoteHash;
+        confirmedPersistedHashRef.current = remoteHash;
         applyLocalAppStateToReact(remoteRecord.data);
         setPersistenceStatus((prev) => ({
           phase: 'saved',
           revision: Math.max(prev.revision, remoteRecord.revision || 0),
           lastSavedAt: remoteRecord.updatedAt || new Date().toISOString(),
           storageEngine: prev.storageEngine,
-          pendingWrites: 0
+          pendingWrites: 0,
+          latestContentHash: remoteHash,
+          persistedContentHash: remoteHash,
+          hasUnsavedChanges: false
         }));
       }
     });
@@ -1193,7 +1260,24 @@ const App: React.FC = () => {
   });
   const liveGuideSearchQueryRef = useRef('');
   const liveScrollPositionsRef = useRef<ScrollPositionsMap>({});
-  const sessionPersisterRef = useRef(createUiSessionPersister({ debounceMs: 350 }));
+  const sessionPersisterRef = useRef(
+    createUiSessionPersister({
+      debounceMs: 350,
+      onPreferencesPersistenceChange: (status) => {
+        setUiPrefsPersistence(status);
+      }
+    })
+  );
+
+  const hasUnsavedChanges = useMemo(
+    () =>
+      hasUnsavedLocalChanges(persistenceStatus, {
+        hasUnsavedDraft: hasUnsavedDraftEdits,
+        hasPendingPreferences: uiPrefsPersistence.pending,
+        hasPreferencesError: uiPrefsPersistence.error
+      }),
+    [persistenceStatus, hasUnsavedDraftEdits, uiPrefsPersistence]
+  );
 
   const currentActiveScreen: ActiveModalScreen = useMemo(() => {
     if (isAssignmentModalOpen && selectedLesson) return 'assignment';
@@ -1353,7 +1437,11 @@ const App: React.FC = () => {
     };
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       flushAllStateOnExit();
-      if (pendingWritesCountRef.current > 0) {
+      const hasUnconfirmedData =
+        pendingWritesCountRef.current > 0 ||
+        (latestDesiredHashRef.current !== null &&
+          confirmedPersistedHashRef.current !== latestDesiredHashRef.current);
+      if (hasUnconfirmedData) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -3069,18 +3157,34 @@ const App: React.FC = () => {
       };
 
       // 2. Scrittura atomica su IndexedDB prima di confermare
+      const restoredDesiredHash = computeStateContentHash(fullRestoredState);
+      latestDesiredHashRef.current = restoredDesiredHash;
+      setPersistenceStatus((prev) => ({
+        ...prev,
+        phase: 'saving',
+        latestContentHash: restoredDesiredHash,
+        persistedContentHash: confirmedPersistedHashRef.current,
+        hasUnsavedChanges: true,
+        errorMessage: undefined
+      }));
+
       const writeResult = await saveAppStateToLocalDb(fullRestoredState);
       if (!writeResult.ok || !writeResult.verified) {
         throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il ripristino.');
       }
 
+      const confirmedRestoredHash = writeResult.contentHash || restoredDesiredHash;
+      confirmedPersistedHashRef.current = confirmedRestoredHash;
       applyLocalAppStateToReact(fullRestoredState, { resetHistory: true });
       setPersistenceStatus((prev) => ({
         phase: 'saved',
         revision: writeResult.revision || prev.revision,
         lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
         storageEngine: writeResult.storageEngine,
-        pendingWrites: 0
+        pendingWrites: 0,
+        latestContentHash: confirmedRestoredHash,
+        persistedContentHash: confirmedRestoredHash,
+        hasUnsavedChanges: false
       }));
 
       if (navigateToRestoredYear) {
@@ -3101,15 +3205,31 @@ const App: React.FC = () => {
     } catch (err) {
       // Rollback automatico allo snapshot pre-ripristino in caso di errore
       if (safetySnapshot && safetySnapshot.data) {
+        const rollbackHash = computeStateContentHash(safetySnapshot.data);
+        latestDesiredHashRef.current = rollbackHash;
         const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
         applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
         if (rollbackRes.ok && rollbackRes.verified) {
+          const confirmedRollbackHash = rollbackRes.contentHash || rollbackHash;
+          confirmedPersistedHashRef.current = confirmedRollbackHash;
           setPersistenceStatus((prev) => ({
             phase: 'saved',
             revision: rollbackRes.revision || prev.revision,
             lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
             storageEngine: rollbackRes.storageEngine,
-            pendingWrites: 0
+            pendingWrites: 0,
+            latestContentHash: confirmedRollbackHash,
+            persistedContentHash: confirmedRollbackHash,
+            hasUnsavedChanges: false
+          }));
+        } else {
+          setPersistenceStatus((prev) => ({
+            ...prev,
+            phase: 'error',
+            latestContentHash: rollbackHash,
+            persistedContentHash: confirmedPersistedHashRef.current,
+            hasUnsavedChanges: true,
+            errorMessage: rollbackRes.errorMessage || 'Errore di scrittura nel database locale.'
           }));
         }
       }
@@ -3165,18 +3285,34 @@ const App: React.FC = () => {
 
     try {
       // 2. Scrivi e verifica in IndexedDB + specchio atomico localStorage
+      const recoveredDesiredHash = computeStateContentHash(recoveredState);
+      latestDesiredHashRef.current = recoveredDesiredHash;
+      setPersistenceStatus((prev) => ({
+        ...prev,
+        phase: 'saving',
+        latestContentHash: recoveredDesiredHash,
+        persistedContentHash: confirmedPersistedHashRef.current,
+        hasUnsavedChanges: true,
+        errorMessage: undefined
+      }));
+
       const writeResult = await saveAppStateToLocalDb(recoveredState);
       if (!writeResult.ok || !writeResult.verified) {
         throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il ripristino.');
       }
 
+      const confirmedRecoveredHash = writeResult.contentHash || recoveredDesiredHash;
+      confirmedPersistedHashRef.current = confirmedRecoveredHash;
       applyLocalAppStateToReact(recoveredState, { resetHistory: true });
       setPersistenceStatus((prev) => ({
         phase: 'saved',
         revision: writeResult.revision || prev.revision,
         lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
         storageEngine: writeResult.storageEngine,
-        pendingWrites: 0
+        pendingWrites: 0,
+        latestContentHash: confirmedRecoveredHash,
+        persistedContentHash: confirmedRecoveredHash,
+        hasUnsavedChanges: false
       }));
 
       const activeRecoveredYear =
@@ -3230,15 +3366,31 @@ const App: React.FC = () => {
       };
     } catch (writeErr: any) {
       if (safetySnapshot && safetySnapshot.data) {
+        const rollbackHash = computeStateContentHash(safetySnapshot.data);
+        latestDesiredHashRef.current = rollbackHash;
         const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
         applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
         if (rollbackRes.ok && rollbackRes.verified) {
+          const confirmedRollbackHash = rollbackRes.contentHash || rollbackHash;
+          confirmedPersistedHashRef.current = confirmedRollbackHash;
           setPersistenceStatus((prev) => ({
             phase: 'saved',
             revision: rollbackRes.revision || prev.revision,
             lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
             storageEngine: rollbackRes.storageEngine,
-            pendingWrites: 0
+            pendingWrites: 0,
+            latestContentHash: confirmedRollbackHash,
+            persistedContentHash: confirmedRollbackHash,
+            hasUnsavedChanges: false
+          }));
+        } else {
+          setPersistenceStatus((prev) => ({
+            ...prev,
+            phase: 'error',
+            latestContentHash: rollbackHash,
+            persistedContentHash: confirmedPersistedHashRef.current,
+            hasUnsavedChanges: true,
+            errorMessage: rollbackRes.errorMessage || 'Errore di scrittura nel database locale.'
           }));
         }
       }
@@ -3516,17 +3668,40 @@ const App: React.FC = () => {
     if (!snap || !snap.data) {
       throw new Error('Snapshot di sicurezza non trovato.');
     }
+    const snapDesiredHash = computeStateContentHash(snap.data);
+    latestDesiredHashRef.current = snapDesiredHash;
+    setPersistenceStatus((prev) => ({
+      ...prev,
+      phase: 'saving',
+      latestContentHash: snapDesiredHash,
+      persistedContentHash: confirmedPersistedHashRef.current,
+      hasUnsavedChanges: true,
+      errorMessage: undefined
+    }));
     const writeResult = await saveAppStateToLocalDb(snap.data);
     if (!writeResult.ok || !writeResult.verified) {
+      setPersistenceStatus((prev) => ({
+        ...prev,
+        phase: 'error',
+        latestContentHash: snapDesiredHash,
+        persistedContentHash: confirmedPersistedHashRef.current,
+        hasUnsavedChanges: true,
+        errorMessage: writeResult.errorMessage || 'Impossibile ripristinare lo snapshot precedente.'
+      }));
       throw new Error(writeResult.errorMessage || 'Impossibile ripristinare lo snapshot precedente.');
     }
+    const confirmedSnapHash = writeResult.contentHash || snapDesiredHash;
+    confirmedPersistedHashRef.current = confirmedSnapHash;
     applyLocalAppStateToReact(snap.data, { resetHistory: true });
     setPersistenceStatus((prev) => ({
       phase: 'saved',
       revision: writeResult.revision || prev.revision,
       lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
       storageEngine: writeResult.storageEngine,
-      pendingWrites: 0
+      pendingWrites: 0,
+      latestContentHash: confirmedSnapHash,
+      persistedContentHash: confirmedSnapHash,
+      hasUnsavedChanges: false
     }));
     showToast('Stato precedente al ripristino recuperato correttamente.', 'success');
     return true;
@@ -3770,6 +3945,7 @@ const App: React.FC = () => {
         isQuickBackupSaving={isQuickBackupSaving}
         onQuickRestoreLatest={() => { void handleQuickRestoreClick(); }}
         isQuickRestoreLoading={isQuickRestoreLoading}
+        hasUnsavedChanges={hasUnsavedChanges}
         persistenceStatus={persistenceStatus}
         onRetryPersistenceSave={handleRetryPersistenceSave}
         initialMobileWeekView={restoredMobileWeekView}
@@ -3853,6 +4029,7 @@ const App: React.FC = () => {
             }
           }}
           onUpdateRepeatMode={handleUpdateLessonRepeatMode}
+          onDraftDirtyChange={setHasUnsavedDraftEdits}
         />
       )}
       {isAddLessonModalOpen && (selectedLesson && !addLessonSlot ? (

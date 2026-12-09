@@ -492,9 +492,19 @@ const computeSessionFingerprint = (state: UiSessionState): string => {
   return JSON.stringify(comparable);
 };
 
+const computePreferencesFingerprint = (state: UiSessionState): string => {
+  return JSON.stringify({
+    focusClass: state.focusClass,
+    isMobileWeekView: state.isMobileWeekView,
+    guideOpenSections: state.guideOpenSections,
+    remainingHoursYearId: state.remainingHoursYearId
+  });
+};
+
 export interface UiSessionPersister {
   scheduleSave: (state: UiSessionState) => void;
   flushNow: (state?: UiSessionState | null) => void;
+  seedPersistedState: (state: UiSessionState) => void;
   cancel: () => void;
   getLastWrittenFingerprint: () => string;
 }
@@ -502,20 +512,44 @@ export interface UiSessionPersister {
 /**
  * Gestore efficiente di salvataggio sessione con debounce e deduplicazione:
  * evita scritture inutili su IndexedDB durante scroll/digitazione continui,
- * ma garantisce flush immediato su richiesta (chiusura scheda / refresh / background).
+ * garantisce flush immediato su chiusura/refresh e segnala lo stato reale di
+ * persistenza delle preferenze UI su IndexedDB.
  */
 export const createUiSessionPersister = (options?: {
   debounceMs?: number;
   writeIdb?: (state: UiSessionState) => Promise<boolean>;
   writeLs?: (state: UiSessionState) => boolean;
+  onPreferencesPersistenceChange?: (status: { pending: boolean; error: boolean }) => void;
 }): UiSessionPersister => {
   const debounceMs = options?.debounceMs ?? 350;
   const writeIdb = options?.writeIdb ?? saveUiSessionRecordToLocalDb;
   const writeLs = options?.writeLs ?? writeUiSessionMirrorToLocalStorage;
+  const notifyPrefs = options?.onPreferencesPersistenceChange;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pendingState: UiSessionState | null = null;
   let lastWrittenFingerprint = '';
+  let latestDesiredPrefsFp = '';
+  let lastConfirmedPrefsFp = '';
+  let prefsWriteSeq = 0;
+  let lastConfirmedPrefsSeq = 0;
+  let inFlightPrefsWrites = 0;
+  let lastPrefsWriteFailed = false;
+  let lastEmittedPending = false;
+  let lastEmittedError = false;
+
+  const emitPrefsStatus = () => {
+    if (!notifyPrefs) return;
+    const hasUnconfirmedPrefs =
+      latestDesiredPrefsFp !== '' && latestDesiredPrefsFp !== lastConfirmedPrefsFp;
+    const pending = inFlightPrefsWrites > 0 || (hasUnconfirmedPrefs && !lastPrefsWriteFailed);
+    const error = lastPrefsWriteFailed && hasUnconfirmedPrefs;
+    if (pending !== lastEmittedPending || error !== lastEmittedError) {
+      lastEmittedPending = pending;
+      lastEmittedError = error;
+      notifyPrefs({ pending, error });
+    }
+  };
 
   const commit = (candidate: UiSessionState, forceSyncLs: boolean) => {
     const sanitized = sanitizeUiSessionState({
@@ -525,24 +559,89 @@ export const createUiSessionPersister = (options?: {
     if (!sanitized) return;
 
     const fingerprint = computeSessionFingerprint(sanitized);
-    if (!forceSyncLs && fingerprint === lastWrittenFingerprint) {
+    const prefsFp = computePreferencesFingerprint(sanitized);
+    const prefsChanged = prefsFp !== lastConfirmedPrefsFp;
+
+    if (!forceSyncLs && fingerprint === lastWrittenFingerprint && !prefsChanged) {
       return;
     }
 
     lastWrittenFingerprint = fingerprint;
+    let writeSeq = 0;
+    if (prefsChanged) {
+      latestDesiredPrefsFp = prefsFp;
+      writeSeq = ++prefsWriteSeq;
+      inFlightPrefsWrites += 1;
+      lastPrefsWriteFailed = false;
+      emitPrefsStatus();
+    }
+
     writeLs(sanitized);
-    void writeIdb(sanitized);
+    Promise.resolve(writeIdb(sanitized))
+      .then((ok) => {
+        if (prefsChanged) {
+          inFlightPrefsWrites = Math.max(0, inFlightPrefsWrites - 1);
+          if (ok) {
+            if (writeSeq > lastConfirmedPrefsSeq) {
+              lastConfirmedPrefsSeq = writeSeq;
+              lastConfirmedPrefsFp = prefsFp;
+            }
+            if (lastConfirmedPrefsFp === latestDesiredPrefsFp) {
+              lastPrefsWriteFailed = false;
+            }
+          } else if (writeSeq >= lastConfirmedPrefsSeq) {
+            lastPrefsWriteFailed = true;
+          }
+          emitPrefsStatus();
+        }
+      })
+      .catch(() => {
+        if (prefsChanged) {
+          inFlightPrefsWrites = Math.max(0, inFlightPrefsWrites - 1);
+          if (writeSeq >= lastConfirmedPrefsSeq) {
+            lastPrefsWriteFailed = true;
+          }
+          emitPrefsStatus();
+        }
+      });
   };
 
   return {
+    seedPersistedState: (state: UiSessionState) => {
+      const sanitized = sanitizeUiSessionState(state);
+      if (!sanitized) return;
+      const fp = computeSessionFingerprint(sanitized);
+      const prefsFp = computePreferencesFingerprint(sanitized);
+      lastWrittenFingerprint = fp;
+      latestDesiredPrefsFp = prefsFp;
+      lastConfirmedPrefsFp = prefsFp;
+      lastPrefsWriteFailed = false;
+      emitPrefsStatus();
+    },
     scheduleSave: (state: UiSessionState) => {
       const sanitized = sanitizeUiSessionState(state);
       if (!sanitized) return;
       const fingerprint = computeSessionFingerprint(sanitized);
-      if (fingerprint === lastWrittenFingerprint && !timer) {
+      const prefsFp = computePreferencesFingerprint(sanitized);
+      const prefsChanged = prefsFp !== lastConfirmedPrefsFp;
+
+      if (latestDesiredPrefsFp !== '' && latestDesiredPrefsFp !== prefsFp) {
+        latestDesiredPrefsFp = prefsFp;
+        if (!prefsChanged) {
+          lastPrefsWriteFailed = false;
+          emitPrefsStatus();
+        }
+      }
+
+      if (fingerprint === lastWrittenFingerprint && !prefsChanged && !timer) {
         return;
       }
       pendingState = sanitized;
+      if (prefsChanged) {
+        latestDesiredPrefsFp = prefsFp;
+        lastPrefsWriteFailed = false;
+        emitPrefsStatus();
+      }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;

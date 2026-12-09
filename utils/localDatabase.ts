@@ -121,8 +121,36 @@ export interface PersistenceStatusInfo {
   lastSavedAt: string | null;
   storageEngine: 'indexeddb' | 'localstorage_fallback';
   pendingWrites: number;
+  latestContentHash?: string | null;
+  persistedContentHash?: string | null;
+  hasUnsavedChanges?: boolean;
   errorMessage?: string;
 }
+
+/**
+ * Determina in modo autorevole se esistono modifiche locali non ancora confermate
+ * nel database locale (scritture pendenti, errori di scrittura, disallineamento hash
+ * tra memoria e database locale, bozze attive o preferenze in attesa di scrittura).
+ */
+export const hasUnsavedLocalChanges = (
+  status: PersistenceStatusInfo | null | undefined,
+  extra?: { hasUnsavedDraft?: boolean; hasPendingPreferences?: boolean; hasPreferencesError?: boolean }
+): boolean => {
+  if (extra?.hasUnsavedDraft || extra?.hasPendingPreferences || extra?.hasPreferencesError) {
+    return true;
+  }
+  if (!status) return false;
+  if (status.phase === 'loading') return false;
+  if (status.phase === 'saving' || status.phase === 'unsaved' || status.phase === 'error') {
+    return true;
+  }
+  if (status.pendingWrites > 0) return true;
+  if (status.hasUnsavedChanges) return true;
+  if (status.latestContentHash && status.persistedContentHash !== status.latestContentHash) {
+    return true;
+  }
+  return false;
+};
 
 const isIndexedDBAvailable = (): boolean => {
   try {

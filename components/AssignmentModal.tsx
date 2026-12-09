@@ -24,6 +24,7 @@ interface AssignmentModalProps {
   students?: Student[];
   onAddRecoveryNote?: (absentNames: string[], examType: string) => void;
   onUpdateRepeatMode?: (lesson: Lesson, mode: RepeatMode, dateStr: string) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const TAG_DONE = '{V}';
@@ -391,7 +392,8 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
   onEdit,
   students = [],
   onAddRecoveryNote,
-  onUpdateRepeatMode
+  onUpdateRepeatMode,
+  onDraftDirtyChange
 }) => {
   const isDisposizione = isDisposizioneLesson(lesson);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>(lesson.repeatMode || (lesson.weekStart ? 'none' : 'weekly'));
@@ -596,16 +598,37 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
       reSynced,
       votoSynced
     });
-    if (sig === lastCommittedNoteSigRef.current) return;
+    if (sig === lastCommittedNoteSigRef.current) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
 
     lastCommittedNoteSigRef.current = sig;
     lastSyncedNoteSigRef.current = sig;
     onSaveNote(buildCurrentDraftNote());
+    onDraftDirtyChange?.(false);
   };
 
   // Salvataggio automatico continuo durante la modifica (debounce 350ms)
   useEffect(() => {
-    if (!isOpen || !hasLocalEditsRef.current) return;
+    if (!isOpen || !hasLocalEditsRef.current) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const sig = JSON.stringify({
+      toCheck,
+      checkStatus,
+      toDo,
+      doStatus,
+      misc,
+      miscStatus,
+      type: lessonType,
+      reSynced,
+      votoSynced
+    });
+    if (sig !== lastCommittedNoteSigRef.current) {
+      onDraftDirtyChange?.(true);
+    }
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
     }
@@ -620,7 +643,13 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
         autoSaveTimerRef.current = null;
       }
     };
-  }, [isOpen, toCheck, checkStatus, toDo, doStatus, misc, miscStatus, lessonType, reSynced, votoSynced]);
+  }, [isOpen, toCheck, checkStatus, toDo, doStatus, misc, miscStatus, lessonType, reSynced, votoSynced, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   // Flush immediato su chiusura scheda, refresh o passaggio in background
   useEffect(() => {

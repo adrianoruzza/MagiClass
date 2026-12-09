@@ -58,6 +58,7 @@ interface ScheduleViewProps {
   isQuickBackupSaving?: boolean;
   onQuickRestoreLatest?: () => void;
   isQuickRestoreLoading?: boolean;
+  hasUnsavedChanges?: boolean;
   persistenceStatus?: PersistenceStatusInfo;
   onRetryPersistenceSave?: () => void;
   initialMobileWeekView?: boolean;
@@ -289,6 +290,7 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
   isQuickBackupSaving = false,
   onQuickRestoreLatest,
   isQuickRestoreLoading = false,
+  hasUnsavedChanges = false,
   persistenceStatus,
   onRetryPersistenceSave,
   initialMobileWeekView,
@@ -327,6 +329,17 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
       </button>
     );
   };
+
+  const floppyIconToneClass = hasUnsavedChanges
+    ? 'bg-white/20 hover:bg-white/30 active:bg-white/35 text-white'
+    : 'bg-white/10 hover:bg-white/20 active:bg-white/30 text-neutral-400 hover:text-neutral-200';
+
+  const floppyTooltip =
+    persistenceStatus?.phase === 'error'
+      ? 'Salva backup — Modifiche non ancora salvate nel database locale (errore di salvataggio)'
+      : hasUnsavedChanges
+        ? 'Salva backup — Modifiche in salvataggio nel database locale...'
+        : 'Salva backup — Tutti i dati sono salvati nel database locale';
 
   const hoursArray = useMemo(() => Array.from({ length: maxHours }, (_, i) => i + 1), [maxHours]);
 
@@ -1677,13 +1690,14 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                 <button
                   onClick={onQuickBackup}
                   disabled={isQuickBackupSaving}
-                  className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center bg-white/10 hover:bg-white/20 active:bg-white/30 text-white rounded-full transition-all magi-press shadow-xs shrink-0 ${
+                  data-save-state={hasUnsavedChanges ? 'unsaved' : 'saved'}
+                  className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-all duration-200 magi-press shadow-xs shrink-0 ${floppyIconToneClass} ${
                     isQuickBackupSaving ? 'opacity-60 animate-pulse cursor-wait' : ''
                   }`}
-                  title="Salva backup"
-                  aria-label="Salva backup"
+                  title={floppyTooltip}
+                  aria-label={floppyTooltip}
                 >
-                  <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4 transition-colors duration-200" />
                 </button>
               )}
             </div>
@@ -1909,13 +1923,14 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               <button
                 onClick={onQuickBackup}
                 disabled={isQuickBackupSaving}
-                className={`w-8 h-8 flex items-center justify-center bg-white/10 hover:bg-white/20 active:bg-white/30 text-white rounded-full transition-all magi-press shadow-xs shrink-0 ${
+                data-save-state={hasUnsavedChanges ? 'unsaved' : 'saved'}
+                className={`w-8 h-8 flex items-center justify-center rounded-full transition-all duration-200 magi-press shadow-xs shrink-0 ${floppyIconToneClass} ${
                   isQuickBackupSaving ? 'opacity-60 animate-pulse cursor-wait' : ''
                 }`}
-                title="Salva backup"
-                aria-label="Salva backup"
+                title={floppyTooltip}
+                aria-label={floppyTooltip}
               >
-                <Save className="w-4 h-4" />
+                <Save className="w-4 h-4 transition-colors duration-200" />
               </button>
             )}
           </div>
@@ -2051,13 +2066,14 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
               <button
                 onClick={onQuickBackup}
                 disabled={isQuickBackupSaving}
-                className={`p-2 bg-white/10 hover:bg-white/20 text-white rounded-full transition-all magi-press shadow-sm ${
+                data-save-state={hasUnsavedChanges ? 'unsaved' : 'saved'}
+                className={`p-2 rounded-full transition-all duration-200 magi-press shadow-sm ${floppyIconToneClass} ${
                   isQuickBackupSaving ? 'opacity-60 animate-pulse cursor-wait' : ''
                 }`}
-                title="Salva backup"
-                aria-label="Salva backup"
+                title={floppyTooltip}
+                aria-label={floppyTooltip}
               >
-                <Save className="w-6 h-6" />
+                <Save className="w-6 h-6 transition-colors duration-200" />
               </button>
             )}
           </div>
