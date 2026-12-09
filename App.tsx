@@ -46,6 +46,7 @@ import { applyLessonRepetition, isDisposizioneLesson } from './utils/repetitionU
 import { findNoteIndexForLesson, normalizeNoteDate, hasMeaningfulNoteContent } from './utils/noteLookup';
 import {
   LocalAppState,
+  LocalDbWriteResult,
   PersistenceStatusInfo,
   initAndLoadLocalDatabase,
   saveAppStateToLocalDb,
@@ -677,11 +678,42 @@ const App: React.FC = () => {
     error: false
   });
 
+  const dirtyDraftSourcesRef = useRef<Set<string>>(new Set());
+  const setDraftSourceDirty = useCallback((source: string, isDirty: boolean) => {
+    const sources = dirtyDraftSourcesRef.current;
+    const hadSource = sources.has(source);
+    if (isDirty && !hadSource) {
+      sources.add(source);
+      setHasUnsavedDraftEdits(sources.size > 0);
+    } else if (!isDirty && hadSource) {
+      sources.delete(source);
+      setHasUnsavedDraftEdits(sources.size > 0);
+    }
+  }, []);
+
+  const draftDirtyHandlers = useMemo(
+    () => ({
+      assignment: (dirty: boolean) => setDraftSourceDirty('assignment', dirty),
+      editLesson: (dirty: boolean) => setDraftSourceDirty('editLesson', dirty),
+      startDate: (dirty: boolean) => setDraftSourceDirty('startDate', dirty),
+      editTime: (dirty: boolean) => setDraftSourceDirty('editTime', dirty),
+      recess: (dirty: boolean) => setDraftSourceDirty('recess', dirty),
+      subjects: (dirty: boolean) => setDraftSourceDirty('subjects', dirty),
+      hours: (dirty: boolean) => setDraftSourceDirty('hours', dirty),
+      taskDatabase: (dirty: boolean) => setDraftSourceDirty('taskDatabase', dirty),
+      provisional: (dirty: boolean) => setDraftSourceDirty('provisional', dirty)
+    }),
+    [setDraftSourceDirty]
+  );
+
   const isHydratingFromDbRef = useRef(false);
   const isLocalDbReadyRef = useRef(false);
   const lastSavedStateSnapshotRef = useRef<string>('');
   const latestDesiredHashRef = useRef<string | null>(null);
   const confirmedPersistedHashRef = useRef<string | null>(null);
+  const writeSeqCounterRef = useRef<number>(0);
+  const latestDesiredWriteSeqRef = useRef<number>(0);
+  const confirmedWriteSeqRef = useRef<number>(0);
   const lastStorageErrorToastRef = useRef<number>(0);
   const pendingWritesCountRef = useRef<number>(0);
   const latestAppStateRef = useRef<LocalAppState | null>(null);
@@ -745,92 +777,127 @@ const App: React.FC = () => {
     );
   }, []);
 
-  const commitLocalStateSave = useCallback((stateToSave: LocalAppState) => {
-    const desiredHash = computeStateContentHash(stateToSave);
-    latestAppStateRef.current = stateToSave;
-    latestDesiredHashRef.current = desiredHash;
-    lastSavedStateSnapshotRef.current = computeStateSnapshotFromLocalState(stateToSave);
+  const persistStateAndTrack = useCallback(
+    (stateToSave: LocalAppState, options?: { silentErrorToast?: boolean }): Promise<LocalDbWriteResult> => {
+      const desiredHash = computeStateContentHash(stateToSave);
+      const writeSeq = ++writeSeqCounterRef.current;
+      latestAppStateRef.current = stateToSave;
+      latestDesiredHashRef.current = desiredHash;
+      latestDesiredWriteSeqRef.current = writeSeq;
+      lastSavedStateSnapshotRef.current = computeStateSnapshotFromLocalState(stateToSave);
 
-    pendingWritesCountRef.current += 1;
-    setPersistenceStatus((prev) => ({
-      ...prev,
-      phase: 'saving',
-      pendingWrites: pendingWritesCountRef.current,
-      latestContentHash: desiredHash,
-      persistedContentHash: confirmedPersistedHashRef.current,
-      hasUnsavedChanges: true,
-      errorMessage: undefined
-    }));
+      pendingWritesCountRef.current += 1;
+      setPersistenceStatus((prev) => ({
+        ...prev,
+        phase: 'saving',
+        pendingWrites: pendingWritesCountRef.current,
+        latestContentHash: desiredHash,
+        persistedContentHash: confirmedPersistedHashRef.current,
+        hasUnsavedChanges: true,
+        errorMessage: undefined
+      }));
 
-    saveAppStateToLocalDb(stateToSave)
-      .then((res) => {
-        pendingWritesCountRef.current = Math.max(0, pendingWritesCountRef.current - 1);
-        if (res.superseded) {
-          const allSynced =
+      return saveAppStateToLocalDb(stateToSave)
+        .then((res) => {
+          pendingWritesCountRef.current = Math.max(0, pendingWritesCountRef.current - 1);
+
+          if (res.superseded) {
+            // Una scrittura superata non conferma mai il completamento: resta bianca finché
+            // tutte le scritture successive non sono terminate e verificate.
+            const allSynced =
+              pendingWritesCountRef.current === 0 &&
+              confirmedWriteSeqRef.current === latestDesiredWriteSeqRef.current &&
+              confirmedPersistedHashRef.current !== null &&
+              confirmedPersistedHashRef.current === latestDesiredHashRef.current;
+            setPersistenceStatus((prev) => ({
+              ...prev,
+              phase: pendingWritesCountRef.current > 0 ? 'saving' : allSynced ? 'saved' : prev.phase,
+              pendingWrites: pendingWritesCountRef.current,
+              latestContentHash: latestDesiredHashRef.current,
+              persistedContentHash: confirmedPersistedHashRef.current,
+              hasUnsavedChanges: !allSynced
+            }));
+            return res;
+          }
+
+          if (!res.ok || !res.verified) {
+            setPersistenceStatus((prev) => ({
+              ...prev,
+              phase: 'error',
+              revision: res.revision || prev.revision,
+              storageEngine: res.storageEngine,
+              pendingWrites: pendingWritesCountRef.current,
+              latestContentHash: latestDesiredHashRef.current,
+              persistedContentHash: confirmedPersistedHashRef.current,
+              hasUnsavedChanges: true,
+              errorMessage: res.errorMessage || 'Salvataggio nel database locale non confermato.'
+            }));
+            if (!options?.silentErrorToast) {
+              reportStorageError(res.errorMessage);
+            }
+            return res;
+          }
+
+          const confirmedHash = res.contentHash || desiredHash;
+          if (writeSeq >= confirmedWriteSeqRef.current) {
+            confirmedWriteSeqRef.current = writeSeq;
+            confirmedPersistedHashRef.current = confirmedHash;
+          }
+
+          // Torna grigio chiaro ESCLUSIVAMENTE quando TUTTE le scritture in coda sono terminate,
+          // la sequenza confermata coincide con l'ultima modifica richiesta e l'hash riletto dal DB coincide.
+          const allPersisted =
             pendingWritesCountRef.current === 0 &&
-            confirmedPersistedHashRef.current !== null &&
+            confirmedWriteSeqRef.current === latestDesiredWriteSeqRef.current &&
+            latestDesiredHashRef.current !== null &&
             confirmedPersistedHashRef.current === latestDesiredHashRef.current;
+
           setPersistenceStatus((prev) => ({
             ...prev,
-            phase: pendingWritesCountRef.current > 0 ? 'saving' : allSynced ? 'saved' : prev.phase,
-            pendingWrites: pendingWritesCountRef.current,
-            latestContentHash: latestDesiredHashRef.current,
-            persistedContentHash: confirmedPersistedHashRef.current,
-            hasUnsavedChanges: !allSynced
-          }));
-          return;
-        }
-        if (!res.ok || !res.verified) {
-          setPersistenceStatus((prev) => ({
-            ...prev,
-            phase: 'error',
-            revision: res.revision || prev.revision,
+            phase: allPersisted ? 'saved' : 'saving',
+            revision: Math.max(prev.revision, res.revision || 0),
+            lastSavedAt: res.updatedAt || new Date().toISOString(),
             storageEngine: res.storageEngine,
             pendingWrites: pendingWritesCountRef.current,
             latestContentHash: latestDesiredHashRef.current,
             persistedContentHash: confirmedPersistedHashRef.current,
-            hasUnsavedChanges: true,
-            errorMessage: res.errorMessage || 'Salvataggio nel database locale non confermato.'
+            hasUnsavedChanges: !allPersisted,
+            errorMessage: allPersisted ? undefined : prev.errorMessage
           }));
-          reportStorageError(res.errorMessage);
-          return;
-        }
+          return res;
+        })
+        .catch((err: any) => {
+          pendingWritesCountRef.current = Math.max(0, pendingWritesCountRef.current - 1);
+          const msg = err?.message || 'Errore imprevisto durante il salvataggio locale.';
+          setPersistenceStatus((prev) => ({
+            ...prev,
+            phase: 'error',
+            pendingWrites: pendingWritesCountRef.current,
+            latestContentHash: latestDesiredHashRef.current,
+            persistedContentHash: confirmedPersistedHashRef.current,
+            hasUnsavedChanges: true,
+            errorMessage: msg
+          }));
+          if (!options?.silentErrorToast) {
+            reportStorageError(msg);
+          }
+          return {
+            ok: false,
+            verified: false,
+            persistedInIndexedDb: false,
+            persistedInLocalStorage: false,
+            storageEngine: 'indexeddb',
+            errorCode: 'WRITE_FAILED',
+            errorMessage: msg
+          } as LocalDbWriteResult;
+        });
+    },
+    [reportStorageError]
+  );
 
-        const confirmedHash = res.contentHash || desiredHash;
-        confirmedPersistedHashRef.current = confirmedHash;
-        const allPersisted =
-          pendingWritesCountRef.current === 0 &&
-          latestDesiredHashRef.current !== null &&
-          confirmedPersistedHashRef.current === latestDesiredHashRef.current;
-
-        setPersistenceStatus((prev) => ({
-          ...prev,
-          phase: allPersisted ? 'saved' : 'saving',
-          revision: Math.max(prev.revision, res.revision || 0),
-          lastSavedAt: res.updatedAt || new Date().toISOString(),
-          storageEngine: res.storageEngine,
-          pendingWrites: pendingWritesCountRef.current,
-          latestContentHash: latestDesiredHashRef.current,
-          persistedContentHash: confirmedPersistedHashRef.current,
-          hasUnsavedChanges: !allPersisted,
-          errorMessage: allPersisted ? undefined : prev.errorMessage
-        }));
-      })
-      .catch((err: any) => {
-        pendingWritesCountRef.current = Math.max(0, pendingWritesCountRef.current - 1);
-        const msg = err?.message || 'Errore imprevisto durante il salvataggio locale.';
-        setPersistenceStatus((prev) => ({
-          ...prev,
-          phase: 'error',
-          pendingWrites: pendingWritesCountRef.current,
-          latestContentHash: latestDesiredHashRef.current,
-          persistedContentHash: confirmedPersistedHashRef.current,
-          hasUnsavedChanges: true,
-          errorMessage: msg
-        }));
-        reportStorageError(msg);
-      });
-  }, [reportStorageError]);
+  const commitLocalStateSave = useCallback((stateToSave: LocalAppState) => {
+    void persistStateAndTrack(stateToSave);
+  }, [persistStateAndTrack]);
 
   const handleRetryPersistenceSave = useCallback(() => {
     if (!isLocalDbReadyRef.current) return;
@@ -910,7 +977,7 @@ const App: React.FC = () => {
     });
   }, []);
 
-  const applyRestoredUiSessionRef = useRef<(rawSession: UiSessionState, loadedData: LocalAppState) => void>(() => {});
+  const applyRestoredUiSessionRef = useRef<(rawSession: UiSessionState, loadedData: LocalAppState) => UiSessionState>((s) => s);
   const isSessionRestoredRef = useRef(false);
 
   // Inizializzazione database locale IndexedDB + recupero automatico + verifica cartella backup + ripristino sessione UI
@@ -929,10 +996,13 @@ const App: React.FC = () => {
 
         const resolvedHash =
           result.record?.contentHash || computeStateContentHash(resolvedData);
+        const initSeq = ++writeSeqCounterRef.current;
         latestDesiredHashRef.current = resolvedHash;
+        latestDesiredWriteSeqRef.current = initSeq;
 
         if (result.storageEngine === 'indexeddb' && result.record) {
           confirmedPersistedHashRef.current = resolvedHash;
+          confirmedWriteSeqRef.current = initSeq;
           setPersistenceStatus({
             phase: 'saved',
             revision: result.record.revision || 1,
@@ -972,8 +1042,8 @@ const App: React.FC = () => {
         try {
           const lastSession = await loadLastUiSession();
           if (!cancelled && lastSession) {
-            applyRestoredUiSessionRef.current(lastSession, resolvedData);
-            sessionPersisterRef.current.seedPersistedState(lastSession);
+            const reconciledSession = applyRestoredUiSessionRef.current(lastSession, resolvedData);
+            sessionPersisterRef.current.seedPersistedState(reconciledSession);
           } else if (!cancelled) {
             sessionPersisterRef.current.seedPersistedState(buildCurrentUiSessionStateRef.current());
           }
@@ -1031,8 +1101,8 @@ const App: React.FC = () => {
         try {
           const lastSession = await loadLastUiSession();
           if (!cancelled && lastSession) {
-            applyRestoredUiSessionRef.current(lastSession, initialSnapshotState);
-            sessionPersisterRef.current.seedPersistedState(lastSession);
+            const reconciledSession = applyRestoredUiSessionRef.current(lastSession, initialSnapshotState);
+            sessionPersisterRef.current.seedPersistedState(reconciledSession);
           } else if (!cancelled) {
             sessionPersisterRef.current.seedPersistedState(buildCurrentUiSessionStateRef.current());
           }
@@ -1057,11 +1127,23 @@ const App: React.FC = () => {
     if (!isInitialDbHydrated) return;
     return subscribeToCrossTabStateUpdates((remoteRecord) => {
       if (!remoteRecord || !remoteRecord.data) return;
+      // Non sovrascrivere mai modifiche locali in attesa o non ancora confermate in questa scheda
+      if (
+        pendingWritesCountRef.current > 0 ||
+        dirtyDraftSourcesRef.current.size > 0 ||
+        (latestDesiredHashRef.current !== null &&
+          confirmedPersistedHashRef.current !== latestDesiredHashRef.current)
+      ) {
+        return;
+      }
       const remoteSnap = computeStateSnapshotFromLocalState(remoteRecord.data);
       if (remoteSnap !== lastSavedStateSnapshotRef.current) {
         const remoteHash = remoteRecord.contentHash || computeStateContentHash(remoteRecord.data);
+        const syncSeq = ++writeSeqCounterRef.current;
         latestDesiredHashRef.current = remoteHash;
         confirmedPersistedHashRef.current = remoteHash;
+        latestDesiredWriteSeqRef.current = syncSeq;
+        confirmedWriteSeqRef.current = syncSeq;
         applyLocalAppStateToReact(remoteRecord.data);
         setPersistenceStatus((prev) => ({
           phase: 'saved',
@@ -1093,11 +1175,6 @@ const App: React.FC = () => {
     if (isHydratingFromDbRef.current) {
       lastSavedStateSnapshotRef.current = stateSnapshot;
       isHydratingFromDbRef.current = false;
-      return;
-    }
-
-    if (isNavigatingHistoryRef.current) {
-      lastSavedStateSnapshotRef.current = stateSnapshot;
       return;
     }
 
@@ -1417,6 +1494,7 @@ const App: React.FC = () => {
     setRestoredGuideSearchQuery(s.guideSearchQuery);
     setRestoredScrollPositions({ ...s.scrollPositions });
     setSessionRestoreRevision((prev) => prev + 1);
+    return s;
   };
 
   // Salvataggio automatico debounced al variare dello stato UI principale
@@ -3156,36 +3234,13 @@ const App: React.FC = () => {
         timeSettingsUpdatedAt: nextTimeSettingsUpdatedAt
       };
 
-      // 2. Scrittura atomica su IndexedDB prima di confermare
-      const restoredDesiredHash = computeStateContentHash(fullRestoredState);
-      latestDesiredHashRef.current = restoredDesiredHash;
-      setPersistenceStatus((prev) => ({
-        ...prev,
-        phase: 'saving',
-        latestContentHash: restoredDesiredHash,
-        persistedContentHash: confirmedPersistedHashRef.current,
-        hasUnsavedChanges: true,
-        errorMessage: undefined
-      }));
-
-      const writeResult = await saveAppStateToLocalDb(fullRestoredState);
+      // 2. Scrittura atomica su IndexedDB tracciata dal sistema unificato prima di confermare
+      const writeResult = await persistStateAndTrack(fullRestoredState, { silentErrorToast: true });
       if (!writeResult.ok || !writeResult.verified) {
         throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il ripristino.');
       }
 
-      const confirmedRestoredHash = writeResult.contentHash || restoredDesiredHash;
-      confirmedPersistedHashRef.current = confirmedRestoredHash;
       applyLocalAppStateToReact(fullRestoredState, { resetHistory: true });
-      setPersistenceStatus((prev) => ({
-        phase: 'saved',
-        revision: writeResult.revision || prev.revision,
-        lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
-        storageEngine: writeResult.storageEngine,
-        pendingWrites: 0,
-        latestContentHash: confirmedRestoredHash,
-        persistedContentHash: confirmedRestoredHash,
-        hasUnsavedChanges: false
-      }));
 
       if (navigateToRestoredYear) {
         const [y, m, d] = targetYearSummary.startDate.split('-').map(Number);
@@ -3205,33 +3260,8 @@ const App: React.FC = () => {
     } catch (err) {
       // Rollback automatico allo snapshot pre-ripristino in caso di errore
       if (safetySnapshot && safetySnapshot.data) {
-        const rollbackHash = computeStateContentHash(safetySnapshot.data);
-        latestDesiredHashRef.current = rollbackHash;
-        const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
+        await persistStateAndTrack(safetySnapshot.data, { silentErrorToast: true });
         applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
-        if (rollbackRes.ok && rollbackRes.verified) {
-          const confirmedRollbackHash = rollbackRes.contentHash || rollbackHash;
-          confirmedPersistedHashRef.current = confirmedRollbackHash;
-          setPersistenceStatus((prev) => ({
-            phase: 'saved',
-            revision: rollbackRes.revision || prev.revision,
-            lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
-            storageEngine: rollbackRes.storageEngine,
-            pendingWrites: 0,
-            latestContentHash: confirmedRollbackHash,
-            persistedContentHash: confirmedRollbackHash,
-            hasUnsavedChanges: false
-          }));
-        } else {
-          setPersistenceStatus((prev) => ({
-            ...prev,
-            phase: 'error',
-            latestContentHash: rollbackHash,
-            persistedContentHash: confirmedPersistedHashRef.current,
-            hasUnsavedChanges: true,
-            errorMessage: rollbackRes.errorMessage || 'Errore di scrittura nel database locale.'
-          }));
-        }
       }
       throw err;
     }
@@ -3284,36 +3314,13 @@ const App: React.FC = () => {
     );
 
     try {
-      // 2. Scrivi e verifica in IndexedDB + specchio atomico localStorage
-      const recoveredDesiredHash = computeStateContentHash(recoveredState);
-      latestDesiredHashRef.current = recoveredDesiredHash;
-      setPersistenceStatus((prev) => ({
-        ...prev,
-        phase: 'saving',
-        latestContentHash: recoveredDesiredHash,
-        persistedContentHash: confirmedPersistedHashRef.current,
-        hasUnsavedChanges: true,
-        errorMessage: undefined
-      }));
-
-      const writeResult = await saveAppStateToLocalDb(recoveredState);
+      // 2. Scrivi e verifica in IndexedDB + specchio atomico localStorage tramite il tracker unificato
+      const writeResult = await persistStateAndTrack(recoveredState, { silentErrorToast: true });
       if (!writeResult.ok || !writeResult.verified) {
         throw new Error(writeResult.errorMessage || 'Scrittura database locale fallita durante il ripristino.');
       }
 
-      const confirmedRecoveredHash = writeResult.contentHash || recoveredDesiredHash;
-      confirmedPersistedHashRef.current = confirmedRecoveredHash;
       applyLocalAppStateToReact(recoveredState, { resetHistory: true });
-      setPersistenceStatus((prev) => ({
-        phase: 'saved',
-        revision: writeResult.revision || prev.revision,
-        lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
-        storageEngine: writeResult.storageEngine,
-        pendingWrites: 0,
-        latestContentHash: confirmedRecoveredHash,
-        persistedContentHash: confirmedRecoveredHash,
-        hasUnsavedChanges: false
-      }));
 
       const activeRecoveredYear =
         recoveredState.schoolYears.find(
@@ -3366,39 +3373,14 @@ const App: React.FC = () => {
       };
     } catch (writeErr: any) {
       if (safetySnapshot && safetySnapshot.data) {
-        const rollbackHash = computeStateContentHash(safetySnapshot.data);
-        latestDesiredHashRef.current = rollbackHash;
-        const rollbackRes = await saveAppStateToLocalDb(safetySnapshot.data);
+        await persistStateAndTrack(safetySnapshot.data, { silentErrorToast: true });
         applyLocalAppStateToReact(safetySnapshot.data, { resetHistory: true });
-        if (rollbackRes.ok && rollbackRes.verified) {
-          const confirmedRollbackHash = rollbackRes.contentHash || rollbackHash;
-          confirmedPersistedHashRef.current = confirmedRollbackHash;
-          setPersistenceStatus((prev) => ({
-            phase: 'saved',
-            revision: rollbackRes.revision || prev.revision,
-            lastSavedAt: rollbackRes.updatedAt || new Date().toISOString(),
-            storageEngine: rollbackRes.storageEngine,
-            pendingWrites: 0,
-            latestContentHash: confirmedRollbackHash,
-            persistedContentHash: confirmedRollbackHash,
-            hasUnsavedChanges: false
-          }));
-        } else {
-          setPersistenceStatus((prev) => ({
-            ...prev,
-            phase: 'error',
-            latestContentHash: rollbackHash,
-            persistedContentHash: confirmedPersistedHashRef.current,
-            hasUnsavedChanges: true,
-            errorMessage: rollbackRes.errorMessage || 'Errore di scrittura nel database locale.'
-          }));
-        }
       }
       const errMsg = `Errore durante il ripristino da "${fileName}": ${writeErr?.message || String(writeErr)}. Lo stato precedente è stato preservato.`;
       showToastRef.current(errMsg, 'error', { durationMs: 8500 });
       return { ok: false, fileName, folderName, message: errMsg };
     }
-  }, [getAuthState, applyLocalAppStateToReact, currentDate]);
+  }, [getAuthState, applyLocalAppStateToReact, currentDate, persistStateAndTrack]);
 
   const handleRecoverLatestFromConfiguredFolder = useCallback(async (opts?: {
     silentIfAlreadyUpToDate?: boolean;
@@ -3668,41 +3650,11 @@ const App: React.FC = () => {
     if (!snap || !snap.data) {
       throw new Error('Snapshot di sicurezza non trovato.');
     }
-    const snapDesiredHash = computeStateContentHash(snap.data);
-    latestDesiredHashRef.current = snapDesiredHash;
-    setPersistenceStatus((prev) => ({
-      ...prev,
-      phase: 'saving',
-      latestContentHash: snapDesiredHash,
-      persistedContentHash: confirmedPersistedHashRef.current,
-      hasUnsavedChanges: true,
-      errorMessage: undefined
-    }));
-    const writeResult = await saveAppStateToLocalDb(snap.data);
+    const writeResult = await persistStateAndTrack(snap.data, { silentErrorToast: true });
     if (!writeResult.ok || !writeResult.verified) {
-      setPersistenceStatus((prev) => ({
-        ...prev,
-        phase: 'error',
-        latestContentHash: snapDesiredHash,
-        persistedContentHash: confirmedPersistedHashRef.current,
-        hasUnsavedChanges: true,
-        errorMessage: writeResult.errorMessage || 'Impossibile ripristinare lo snapshot precedente.'
-      }));
       throw new Error(writeResult.errorMessage || 'Impossibile ripristinare lo snapshot precedente.');
     }
-    const confirmedSnapHash = writeResult.contentHash || snapDesiredHash;
-    confirmedPersistedHashRef.current = confirmedSnapHash;
     applyLocalAppStateToReact(snap.data, { resetHistory: true });
-    setPersistenceStatus((prev) => ({
-      phase: 'saved',
-      revision: writeResult.revision || prev.revision,
-      lastSavedAt: writeResult.updatedAt || new Date().toISOString(),
-      storageEngine: writeResult.storageEngine,
-      pendingWrites: 0,
-      latestContentHash: confirmedSnapHash,
-      persistedContentHash: confirmedSnapHash,
-      hasUnsavedChanges: false
-    }));
     showToast('Stato precedente al ripristino recuperato correttamente.', 'success');
     return true;
   };
@@ -4029,16 +3981,16 @@ const App: React.FC = () => {
             }
           }}
           onUpdateRepeatMode={handleUpdateLessonRepeatMode}
-          onDraftDirtyChange={setHasUnsavedDraftEdits}
+          onDraftDirtyChange={draftDirtyHandlers.assignment}
         />
       )}
       {isAddLessonModalOpen && (selectedLesson && !addLessonSlot ? (
-               <EditLessonModal isOpen={isAddLessonModalOpen} onClose={() => { setIsAddLessonModalOpen(false); setSelectedLesson(null); }} lesson={selectedLesson.lesson} dateStr={selectedLesson.dateStr} subjects={activeSubjects} classes={activeClasses} onSave={handleEditLesson} />
+               <EditLessonModal isOpen={isAddLessonModalOpen} onClose={() => { setIsAddLessonModalOpen(false); setSelectedLesson(null); }} lesson={selectedLesson.lesson} dateStr={selectedLesson.dateStr} subjects={activeSubjects} classes={activeClasses} onSave={handleEditLesson} onDraftDirtyChange={draftDirtyHandlers.editLesson} />
           ) : (
               <AddLessonModal isOpen={isAddLessonModalOpen} onClose={() => { setIsAddLessonModalOpen(false); setAddLessonSlot(null); }} day={addLessonSlot?.day || null} hour={addLessonSlot?.hour || null} subjects={activeSubjects} classes={activeClasses} onSave={handleAddLesson} />
           )
       )}
-      <StartDateModal isOpen={isStartDateModalOpen} onClose={() => setIsStartDateModalOpen(false)} onBack={() => { setIsStartDateModalOpen(false); setIsSettingsMenuOpen(true); }} schoolYears={schoolYears} currentDate={currentDate} onSave={handleSaveStartDate} />
+      <StartDateModal isOpen={isStartDateModalOpen} onClose={() => setIsStartDateModalOpen(false)} onBack={() => { setIsStartDateModalOpen(false); setIsSettingsMenuOpen(true); }} schoolYears={schoolYears} currentDate={currentDate} onSave={handleSaveStartDate} onDraftDirtyChange={draftDirtyHandlers.startDate} />
       <DayStatusModal isOpen={isDayStatusModalOpen} onClose={() => setIsDayStatusModalOpen(false)} date={selectedDayStatusDate || new Date()} currentStatus={specialDays.find(sd => sd.date === getLocalDateStr(selectedDayStatusDate || new Date()))?.type || null} onSave={handleSaveDayStatus} />
       <QuickRestoreConfirmModal
         state={quickRestoreModalState}
@@ -4099,6 +4051,7 @@ const App: React.FC = () => {
               : undefined
           }
           associatedRecess={recesses.find(r => r.associatedHour === editingTimeHour) || null}
+          onDraftDirtyChange={draftDirtyHandlers.editTime}
         />
       )}
       <RecessModal 
@@ -4110,6 +4063,7 @@ const App: React.FC = () => {
         durations={durations}
         timeSlots={timeSlots}
         onSave={handleSaveRecesses} 
+        onDraftDirtyChange={draftDirtyHandlers.recess}
       />
       <SubjectManagerModal 
         isOpen={isSubjectManagerOpen} 
@@ -4121,9 +4075,10 @@ const App: React.FC = () => {
         onSaveClasses={handleSaveClasses}
         linkedSubjectGroups={linkedSubjectGroups}
         onSaveLinkedSubjectGroups={handleSaveLinkedSubjectGroups}
+        onDraftDirtyChange={draftDirtyHandlers.subjects}
       />
       <MonthPickerModal isOpen={isMonthPickerOpen} onClose={() => setIsMonthPickerOpen(false)} currentDate={currentDate} onSelectDate={handleSelectMonth} schoolYears={schoolYears} />
-      <HoursSettingsModal isOpen={isHoursSettingsModalOpen} onClose={() => setIsHoursSettingsModalOpen(false)} onBack={() => { setIsHoursSettingsModalOpen(false); setIsSettingsMenuOpen(true); }} currentMaxHours={maxHours} onSave={handleSaveMaxHours} />
+      <HoursSettingsModal isOpen={isHoursSettingsModalOpen} onClose={() => setIsHoursSettingsModalOpen(false)} onBack={() => { setIsHoursSettingsModalOpen(false); setIsSettingsMenuOpen(true); }} currentMaxHours={maxHours} onSave={handleSaveMaxHours} onDraftDirtyChange={draftDirtyHandlers.hours} />
       <TaskDatabaseModal
         isOpen={isTaskDatabaseModalOpen}
         onClose={() => setIsTaskDatabaseModalOpen(false)}
@@ -4137,6 +4092,7 @@ const App: React.FC = () => {
         sessionRestoreKey={sessionRestoreRevision}
         onExpandedTemplateChange={handleExpandedTaskTemplateChange}
         onScrollPositionChange={handleScrollPositionChange}
+        onDraftDirtyChange={draftDirtyHandlers.taskDatabase}
       />
       <SettingsMenuModal 
         isOpen={isSettingsMenuOpen} 
@@ -4147,7 +4103,7 @@ const App: React.FC = () => {
         onOpenRecess={() => setIsRecessModalOpen(true)} 
         onOpenGuide={() => setIsGuideModalOpen(true)} 
         onOpenTaskDatabase={() => setIsTaskDatabaseModalOpen(true)} 
-        onOpenProvisionalSchedule={() => setIsProvisionalScheduleModalOpen(true)}
+        onOpenProvisionalSchedule={() => setIsProvisionalScheduleModalOpen(true)} 
         onOpenBackup={() => setIsBackupModalOpen(true)}
         installPrompt={installPrompt}
         onInstalled={() => setInstallPrompt(null)}
@@ -4161,6 +4117,7 @@ const App: React.FC = () => {
         onSave={handleSaveProvisionalPeriods} 
         defaultTimeSlots={timeSlots}
         maxHours={maxHours}
+        onDraftDirtyChange={draftDirtyHandlers.provisional}
       />
       <SearchModal
         isOpen={isSearchModalOpen}

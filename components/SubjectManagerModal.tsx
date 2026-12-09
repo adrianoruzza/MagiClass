@@ -17,6 +17,7 @@ interface SubjectManagerModalProps {
   onSaveClasses: (classes: ClassEntity[]) => void;
   linkedSubjectGroups?: LinkedSubjectGroup[];
   onSaveLinkedSubjectGroups?: (groups: LinkedSubjectGroup[]) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const SubjectManagerModal: React.FC<SubjectManagerModalProps> = ({
@@ -29,6 +30,7 @@ const SubjectManagerModal: React.FC<SubjectManagerModalProps> = ({
   onSaveClasses,
   linkedSubjectGroups = [],
   onSaveLinkedSubjectGroups,
+  onDraftDirtyChange,
 }) => {
   const [localSubjects, setLocalSubjects] = useState<Subject[]>(() => JSON.parse(JSON.stringify(subjects)));
   const [newName, setNewName] = useState('');
@@ -75,6 +77,28 @@ const SubjectManagerModal: React.FC<SubjectManagerModalProps> = ({
   const [editClassName, setEditClassName] = useState('');
   const [editClassColor, setEditClassColor] = useState('');
   const [editClassSubjectIds, setEditClassSubjectIds] = useState<string[]>([]);
+  const [isStudentListDirty, setIsStudentListDirty] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setIsStudentListDirty(false);
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const hasUnsaved =
+      isStudentListDirty ||
+      editingSubjectId !== null ||
+      editingClassId !== null ||
+      newName.trim().length > 0 ||
+      newClassName.trim().length > 0;
+    onDraftDirtyChange?.(hasUnsaved);
+  }, [isOpen, isStudentListDirty, editingSubjectId, editingClassId, newName, newClassName, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen) return null;
 
@@ -572,6 +596,7 @@ const SubjectManagerModal: React.FC<SubjectManagerModalProps> = ({
               onClose={() => setIsStudentListOpen(false)}
               selectedClass={selectedClassForStudents}
               onSave={handleSaveStudentsForClass}
+              onDraftDirtyChange={setIsStudentListDirty}
             />
           </div>
         )}

@@ -332,13 +332,13 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   const floppyIconToneClass = hasUnsavedChanges
     ? 'bg-white/20 hover:bg-white/30 active:bg-white/35 text-white'
-    : 'bg-white/10 hover:bg-white/20 active:bg-white/30 text-neutral-400 hover:text-neutral-200';
+    : 'bg-white/10 hover:bg-white/20 active:bg-white/30 text-neutral-400 hover:text-neutral-300';
 
   const floppyTooltip =
     persistenceStatus?.phase === 'error'
-      ? 'Salva backup — Modifiche non ancora salvate nel database locale (errore di salvataggio)'
+      ? 'Salva backup — Modifiche non salvate nel database locale (errore di salvataggio)'
       : hasUnsavedChanges
-        ? 'Salva backup — Modifiche in salvataggio nel database locale...'
+        ? 'Salva backup — Modifiche non ancora salvate nel database locale'
         : 'Salva backup — Tutti i dati sono salvati nel database locale';
 
   const hoursArray = useMemo(() => Array.from({ length: maxHours }, (_, i) => i + 1), [maxHours]);
@@ -1691,13 +1691,13 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                   onClick={onQuickBackup}
                   disabled={isQuickBackupSaving}
                   data-save-state={hasUnsavedChanges ? 'unsaved' : 'saved'}
-                  className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-all duration-200 magi-press shadow-xs shrink-0 ${floppyIconToneClass} ${
-                    isQuickBackupSaving ? 'opacity-60 animate-pulse cursor-wait' : ''
+                  className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full magi-press shadow-xs shrink-0 ${floppyIconToneClass} ${
+                    isQuickBackupSaving ? 'cursor-wait' : ''
                   }`}
                   title={floppyTooltip}
                   aria-label={floppyTooltip}
                 >
-                  <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4 transition-colors duration-200" />
+                  <Save className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 </button>
               )}
             </div>
@@ -1924,13 +1924,13 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                 onClick={onQuickBackup}
                 disabled={isQuickBackupSaving}
                 data-save-state={hasUnsavedChanges ? 'unsaved' : 'saved'}
-                className={`w-8 h-8 flex items-center justify-center rounded-full transition-all duration-200 magi-press shadow-xs shrink-0 ${floppyIconToneClass} ${
-                  isQuickBackupSaving ? 'opacity-60 animate-pulse cursor-wait' : ''
+                className={`w-8 h-8 flex items-center justify-center rounded-full magi-press shadow-xs shrink-0 ${floppyIconToneClass} ${
+                  isQuickBackupSaving ? 'cursor-wait' : ''
                 }`}
                 title={floppyTooltip}
                 aria-label={floppyTooltip}
               >
-                <Save className="w-4 h-4 transition-colors duration-200" />
+                <Save className="w-4 h-4" />
               </button>
             )}
           </div>
@@ -2067,13 +2067,13 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
                 onClick={onQuickBackup}
                 disabled={isQuickBackupSaving}
                 data-save-state={hasUnsavedChanges ? 'unsaved' : 'saved'}
-                className={`p-2 rounded-full transition-all duration-200 magi-press shadow-sm ${floppyIconToneClass} ${
-                  isQuickBackupSaving ? 'opacity-60 animate-pulse cursor-wait' : ''
+                className={`p-2 rounded-full magi-press shadow-sm ${floppyIconToneClass} ${
+                  isQuickBackupSaving ? 'cursor-wait' : ''
                 }`}
                 title={floppyTooltip}
                 aria-label={floppyTooltip}
               >
-                <Save className="w-6 h-6 transition-colors duration-200" />
+                <Save className="w-6 h-6" />
               </button>
             )}
           </div>

@@ -11,6 +11,7 @@ interface EditLessonModalProps {
   subjects: Subject[];
   classes: ClassEntity[];
   onSave: (lessonId: string, className: string, subject: string, room: string, dateStr?: string, repeatMode?: RepeatMode) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const SPECIAL_TYPES = ['A DISPOSIZIONE', 'BUCO'];
@@ -23,6 +24,7 @@ const EditLessonModal: React.FC<EditLessonModalProps> = ({
   subjects,
   classes,
   onSave,
+  onDraftDirtyChange,
 }) => {
   const [className, setClassName] = useState('');
   const [selectedSubject, setSelectedSubject] = useState('');
@@ -59,6 +61,26 @@ const EditLessonModal: React.FC<EditLessonModalProps> = ({
        }
     }
   }, [className, filteredSubjects, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !lesson) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const baseRepeat: RepeatMode = lesson.repeatMode || (lesson.weekStart ? 'none' : 'weekly');
+    const isDirty =
+      className !== lesson.className ||
+      selectedSubject !== (lesson.subject || '') ||
+      room !== (lesson.room || '') ||
+      (className === 'A DISPOSIZIONE' && repeatMode !== baseRepeat);
+    onDraftDirtyChange?.(isDirty);
+  }, [isOpen, lesson, className, selectedSubject, room, repeatMode, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen || !lesson) return null;
 

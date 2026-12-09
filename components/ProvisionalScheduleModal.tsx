@@ -26,6 +26,7 @@ interface ProvisionalScheduleModalProps {
   onSave: (periods: ProvisionalSchedulePeriod[]) => void;
   defaultTimeSlots: Record<number, string>;
   maxHours: number;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const formatDisplayDate = (dStr: string) => {
@@ -64,6 +65,7 @@ const ProvisionalScheduleModal: React.FC<ProvisionalScheduleModalProps> = ({
   onSave,
   defaultTimeSlots,
   maxHours,
+  onDraftDirtyChange,
 }) => {
   const [localPeriods, setLocalPeriods] = useState<ProvisionalSchedulePeriod[]>(() => {
     return Array.isArray(provisionalPeriods) ? JSON.parse(JSON.stringify(provisionalPeriods)) : [];
@@ -94,6 +96,25 @@ const ProvisionalScheduleModal: React.FC<ProvisionalScheduleModalProps> = ({
   const [directEditingPeriodId, setDirectEditingPeriodId] = useState<string | null>(null);
   const [directTimeSlots, setDirectTimeSlots] = useState<Record<number, string>>({});
   const [expandedPreviewPeriodId, setExpandedPreviewPeriodId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const isDirty =
+      JSON.stringify(localPeriods) !== JSON.stringify(provisionalPeriods || []) ||
+      editingId !== null ||
+      directEditingPeriodId !== null ||
+      Boolean(startDate || endDate || label.trim());
+    onDraftDirtyChange?.(isDirty);
+  }, [isOpen, localPeriods, provisionalPeriods, editingId, directEditingPeriodId, startDate, endDate, label, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen) return null;
 

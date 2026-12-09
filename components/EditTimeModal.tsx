@@ -16,6 +16,7 @@ interface EditTimeModalProps {
     endDate: string;
   };
   associatedRecess?: Recess | null;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const EditTimeModal: React.FC<EditTimeModalProps> = ({
@@ -26,6 +27,7 @@ const EditTimeModal: React.FC<EditTimeModalProps> = ({
   onSave,
   periodInfo,
   associatedRecess,
+  onDraftDirtyChange,
 }) => {
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
@@ -69,6 +71,21 @@ const EditTimeModal: React.FC<EditTimeModalProps> = ({
       }
     }
   }, [isOpen, currentLabel]);
+
+  useEffect(() => {
+    if (!isOpen || !currentLabel || !start || !end) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const normalizedCurrent = currentLabel.split('-').map(p => p.trim()).join(' - ');
+    onDraftDirtyChange?.(`${start} - ${end}` !== normalizedCurrent);
+  }, [isOpen, currentLabel, start, end, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen) return null;
 

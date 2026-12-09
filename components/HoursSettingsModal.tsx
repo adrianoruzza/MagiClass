@@ -8,6 +8,7 @@ interface HoursSettingsModalProps {
   onBack?: () => void;
   currentMaxHours: number;
   onSave: (hours: number) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const HoursSettingsModal: React.FC<HoursSettingsModalProps> = ({
@@ -16,6 +17,7 @@ const HoursSettingsModal: React.FC<HoursSettingsModalProps> = ({
   onBack,
   currentMaxHours,
   onSave,
+  onDraftDirtyChange,
 }) => {
   const [selectedHours, setSelectedHours] = useState(currentMaxHours);
 
@@ -24,6 +26,20 @@ const HoursSettingsModal: React.FC<HoursSettingsModalProps> = ({
       setSelectedHours(currentMaxHours);
     }
   }, [isOpen, currentMaxHours]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    onDraftDirtyChange?.(selectedHours !== currentMaxHours);
+  }, [isOpen, selectedHours, currentMaxHours, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen) return null;
 

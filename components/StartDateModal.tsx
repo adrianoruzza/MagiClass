@@ -10,6 +10,7 @@ interface StartDateModalProps {
   schoolYears: SchoolYear[];
   currentDate: Date;
   onSave: (schoolYears: SchoolYear[]) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const StartDateModal: React.FC<StartDateModalProps> = ({
@@ -19,6 +20,7 @@ const StartDateModal: React.FC<StartDateModalProps> = ({
   schoolYears,
   currentDate,
   onSave,
+  onDraftDirtyChange,
 }) => {
   const formatDate = (date: Date) => {
     const year = date.getFullYear();
@@ -57,6 +59,23 @@ const StartDateModal: React.FC<StartDateModalProps> = ({
       setSelectedYearId(active ? active.id : (cloned[0]?.id || ''));
     }
   }, [isOpen, schoolYears, currentDate]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const isDirty =
+      JSON.stringify(localYears) !== JSON.stringify(schoolYears) ||
+      Boolean(newClosure.start || newClosure.end || newClosure.label.trim());
+    onDraftDirtyChange?.(isDirty);
+  }, [isOpen, localYears, schoolYears, newClosure, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen) return null;
 

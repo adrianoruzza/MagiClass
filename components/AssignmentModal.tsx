@@ -576,7 +576,7 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
 
   const commitDraftIfDirtyRef = useRef<() => void>(() => {});
   commitDraftIfDirtyRef.current = () => {
-    if (!isOpen || !hasLocalEditsRef.current) return;
+    if (!hasLocalEditsRef.current) return;
     const hasMeaningfulContent = Boolean(
       toCheck.trim() ||
       toDo.trim() ||
@@ -585,7 +585,10 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
       reSynced ||
       votoSynced
     );
-    if (!note && !hasMeaningfulContent) return;
+    if (!note && !hasMeaningfulContent) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
 
     const sig = JSON.stringify({
       toCheck,
@@ -605,16 +608,34 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
 
     lastCommittedNoteSigRef.current = sig;
     lastSyncedNoteSigRef.current = sig;
+    // Passa la scrittura al database locale PRIMA di azzerare la bozza locale
+    // così l'indicatore resta bianco ininterrottamente fino alla conferma del DB locale
     onSaveNote(buildCurrentDraftNote());
     onDraftDirtyChange?.(false);
   };
 
   // Salvataggio automatico continuo durante la modifica (debounce 350ms)
   useEffect(() => {
-    if (!isOpen || !hasLocalEditsRef.current) {
+    if (!isOpen) {
+      if (hasLocalEditsRef.current) {
+        commitDraftIfDirtyRef.current();
+      } else {
+        onDraftDirtyChange?.(false);
+      }
+      return;
+    }
+    if (!hasLocalEditsRef.current) {
       onDraftDirtyChange?.(false);
       return;
     }
+    const hasMeaningfulContent = Boolean(
+      toCheck.trim() ||
+      toDo.trim() ||
+      misc.trim() ||
+      lessonType !== 'lesson' ||
+      reSynced ||
+      votoSynced
+    );
     const sig = JSON.stringify({
       toCheck,
       checkStatus,
@@ -626,16 +647,18 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
       reSynced,
       votoSynced
     });
-    if (sig !== lastCommittedNoteSigRef.current) {
-      onDraftDirtyChange?.(true);
-    }
+    const isDirty = (Boolean(note) || hasMeaningfulContent) && sig !== lastCommittedNoteSigRef.current;
+    onDraftDirtyChange?.(isDirty);
+
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
     }
-    autoSaveTimerRef.current = setTimeout(() => {
-      autoSaveTimerRef.current = null;
-      commitDraftIfDirtyRef.current();
-    }, 350);
+    if (isDirty) {
+      autoSaveTimerRef.current = setTimeout(() => {
+        autoSaveTimerRef.current = null;
+        commitDraftIfDirtyRef.current();
+      }, 350);
+    }
 
     return () => {
       if (autoSaveTimerRef.current) {
@@ -643,10 +666,11 @@ const AssignmentModal: React.FC<AssignmentModalProps> = ({
         autoSaveTimerRef.current = null;
       }
     };
-  }, [isOpen, toCheck, checkStatus, toDo, doStatus, misc, miscStatus, lessonType, reSynced, votoSynced, onDraftDirtyChange]);
+  }, [isOpen, note, toCheck, checkStatus, toDo, doStatus, misc, miscStatus, lessonType, reSynced, votoSynced, onDraftDirtyChange]);
 
   useEffect(() => {
     return () => {
+      commitDraftIfDirtyRef.current();
       onDraftDirtyChange?.(false);
     };
   }, [onDraftDirtyChange]);

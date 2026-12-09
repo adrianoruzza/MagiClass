@@ -8,6 +8,7 @@ interface StudentListModalProps {
   onClose: () => void;
   selectedClass: ClassEntity | null;
   onSave: (classId: string, students: Student[]) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const StudentListModal: React.FC<StudentListModalProps> = ({
@@ -15,6 +16,7 @@ const StudentListModal: React.FC<StudentListModalProps> = ({
   onClose,
   selectedClass,
   onSave,
+  onDraftDirtyChange,
 }) => {
   const [students, setStudents] = useState<Student[]>([]);
   const [newStudentName, setNewStudentName] = useState('');
@@ -31,7 +33,29 @@ const StudentListModal: React.FC<StudentListModalProps> = ({
     }
     setIsBulkMode(false);
     setBulkText('');
+    setNewStudentName('');
+    setEditingId(null);
   }, [selectedClass, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !selectedClass) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const baseline = JSON.stringify(selectedClass.students || []);
+    const isDirty =
+      JSON.stringify(students) !== baseline ||
+      newStudentName.trim().length > 0 ||
+      bulkText.trim().length > 0 ||
+      editingId !== null;
+    onDraftDirtyChange?.(isDirty);
+  }, [isOpen, selectedClass, students, newStudentName, bulkText, editingId, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen || !selectedClass) return null;
 

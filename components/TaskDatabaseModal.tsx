@@ -16,6 +16,7 @@ interface TaskDatabaseModalProps {
   sessionRestoreKey?: number;
   onExpandedTemplateChange?: (templateId: string | null) => void;
   onScrollPositionChange?: (key: 'taskDatabaseModal' | 'taskDatabaseExpanded', scrollTop: number) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const TaskDatabaseModal: React.FC<TaskDatabaseModalProps> = ({
@@ -30,7 +31,8 @@ const TaskDatabaseModal: React.FC<TaskDatabaseModalProps> = ({
   initialExpandedScrollTop = 0,
   sessionRestoreKey = 0,
   onExpandedTemplateChange,
-  onScrollPositionChange
+  onScrollPositionChange,
+  onDraftDirtyChange
 }) => {
   const [localTemplates, setLocalTemplates] = useState<TaskTemplate[]>(() => JSON.parse(JSON.stringify(templates || [])));
   const [expandedTemplateId, setExpandedTemplateId] = useState<string | null>(initialExpandedTemplateId);
@@ -105,27 +107,54 @@ const TaskDatabaseModal: React.FC<TaskDatabaseModalProps> = ({
 
   const commitTemplatesIfDirtyRef = useRef<() => void>(() => {});
   commitTemplatesIfDirtyRef.current = () => {
-    if (!isOpen || !hasLocalEditsRef.current) return;
+    if (!hasLocalEditsRef.current) return;
     const sig = JSON.stringify(localTemplates);
-    if (sig === lastCommittedSigRef.current) return;
+    if (sig === lastCommittedSigRef.current) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
     lastCommittedSigRef.current = sig;
     onSave(localTemplates);
+    onDraftDirtyChange?.(false);
   };
 
   useEffect(() => {
-    if (!isOpen || !hasLocalEditsRef.current) return;
+    if (!isOpen) {
+      if (hasLocalEditsRef.current) {
+        commitTemplatesIfDirtyRef.current();
+      } else {
+        onDraftDirtyChange?.(false);
+      }
+      return;
+    }
+    if (!hasLocalEditsRef.current) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const isDirty = JSON.stringify(localTemplates) !== lastCommittedSigRef.current;
+    onDraftDirtyChange?.(isDirty);
+
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
-    autoSaveTimerRef.current = setTimeout(() => {
-      autoSaveTimerRef.current = null;
-      commitTemplatesIfDirtyRef.current();
-    }, 400);
+    if (isDirty) {
+      autoSaveTimerRef.current = setTimeout(() => {
+        autoSaveTimerRef.current = null;
+        commitTemplatesIfDirtyRef.current();
+      }, 400);
+    }
     return () => {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
     };
-  }, [isOpen, localTemplates]);
+  }, [isOpen, localTemplates, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      commitTemplatesIfDirtyRef.current();
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   useEffect(() => {
     if (!isOpen) return;

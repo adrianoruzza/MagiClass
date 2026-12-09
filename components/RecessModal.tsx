@@ -11,6 +11,7 @@ interface RecessModalProps {
   durations?: Record<number, number>;
   timeSlots?: Record<number, string>;
   onSave: (recesses: Recess[]) => void;
+  onDraftDirtyChange?: (isDirty: boolean) => void;
 }
 
 const addMinutes = (time: string, minutesToAdd: number) => {
@@ -32,6 +33,7 @@ const RecessModal: React.FC<RecessModalProps> = ({
   durations = {},
   timeSlots = {},
   onSave,
+  onDraftDirtyChange,
 }) => {
   const [localRecesses, setLocalRecesses] = useState<Recess[]>(() => JSON.parse(JSON.stringify(recesses || [])));
 
@@ -40,6 +42,21 @@ const RecessModal: React.FC<RecessModalProps> = ({
       setLocalRecesses(JSON.parse(JSON.stringify(recesses || [])));
     }
   }, [isOpen, recesses]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      onDraftDirtyChange?.(false);
+      return;
+    }
+    const isDirty = JSON.stringify(localRecesses) !== JSON.stringify(recesses || []);
+    onDraftDirtyChange?.(isDirty);
+  }, [isOpen, localRecesses, recesses, onDraftDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDraftDirtyChange?.(false);
+    };
+  }, [onDraftDirtyChange]);
 
   if (!isOpen) return null;
 

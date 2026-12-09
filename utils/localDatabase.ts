@@ -141,11 +141,12 @@ export const hasUnsavedLocalChanges = (
   }
   if (!status) return false;
   if (status.phase === 'loading') return false;
-  if (status.phase === 'saving' || status.phase === 'unsaved' || status.phase === 'error') {
+  if (status.phase !== 'saved') {
     return true;
   }
   if (status.pendingWrites > 0) return true;
   if (status.hasUnsavedChanges) return true;
+  if (!status.persistedContentHash) return true;
   if (status.latestContentHash && status.persistedContentHash !== status.latestContentHash) {
     return true;
   }
@@ -1250,14 +1251,24 @@ export const saveAppStateToLocalDb = (state: LocalAppState): Promise<LocalDbWrit
 
       await writePrimaryStateToDb(db, record);
 
-      // Verifica reale post-commit su IndexedDB
+      // Verifica reale post-commit su IndexedDB (controllo sia revisione che hash effettivo dei dati riletti)
       const verified = await readPrimaryStateFromDb(db);
-      const isVerified = Boolean(
+      const verifiedActualHash = verified && verified.data ? computeStateContentHash(verified.data) : null;
+      const isSameRevisionValid = Boolean(
         verified &&
         verified.data &&
-        verified.revision >= nextRevision &&
-        (verified.contentHash === contentHash || verified.revision > nextRevision)
+        verified.revision === nextRevision &&
+        verified.contentHash === contentHash &&
+        verifiedActualHash === contentHash
       );
+      const isNewerRevisionValid = Boolean(
+        verified &&
+        verified.data &&
+        verified.revision > nextRevision &&
+        verifiedActualHash !== null &&
+        (!verified.contentHash || verified.contentHash === verifiedActualHash)
+      );
+      const isVerified = isSameRevisionValid || isNewerRevisionValid;
 
       if (!isVerified) {
         return {
@@ -1275,6 +1286,10 @@ export const saveAppStateToLocalDb = (state: LocalAppState): Promise<LocalDbWrit
         };
       }
 
+      const verifiedPersistedHash = isSameRevisionValid
+        ? contentHash
+        : (verified?.contentHash || verifiedActualHash || contentHash);
+
       // Allinea la revisione finale nello specchio atomico e legacy se incrementata rispetto a plannedRevision
       const finalMeta: LocalMirrorMeta = {
         ...mirrorMeta,
@@ -1289,10 +1304,10 @@ export const saveAppStateToLocalDb = (state: LocalAppState): Promise<LocalDbWrit
 
       return {
         ok: true,
-        revision: nextRevision,
+        revision: verified?.revision || nextRevision,
         updatedAt: nowIso,
         updatedAtMs: nowMs,
-        contentHash,
+        contentHash: verifiedPersistedHash,
         verified: true,
         persistedInIndexedDb: true,
         persistedInLocalStorage: lsResult.ok,
