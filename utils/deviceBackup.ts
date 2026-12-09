@@ -1,5 +1,6 @@
 // Helper per salvataggio, verifica e ripristino backup su disco locale (Windows, macOS, Linux, Android, iOS)
 import { LAST_BACKUP_STORAGE_KEY, APP_VERSION } from '../constants';
+import { computeStateContentHash, LocalAppState } from './localDatabase';
 
 const DB_NAME = 'magiclass_backup_db';
 const STORE_NAME = 'handles';
@@ -8,6 +9,67 @@ const DIRECTORY_KEY = 'backup_dir_handle';
 export const BACKUP_FORMAT_SIGNATURE = 'MAGICLASS_LOCAL_BACKUP';
 export const BACKUP_SCHEMA_VERSION = '2.0';
 export const MAX_SUPPORTED_SCHEMA_MAJOR = 2;
+export const LAST_BACKED_UP_HASH_STORAGE_KEY = 'magiclass_last_backed_up_hash_v1';
+
+export interface BackupTrackedPreferences {
+  focusClass: string | null;
+  isMobileWeekView: boolean;
+  remainingHoursYearId: string | null;
+  guideOpenSections: Record<string, boolean>;
+}
+
+/**
+ * Calcola un'impronta deterministica completa di tutti i dati applicativi
+ * e delle preferenze operative tracciate per confrontare lo stato corrente
+ * con l'ultimo backup effettivamente salvato e verificato su disco.
+ */
+export const computeBackupTrackedHash = (
+  state: LocalAppState,
+  prefs?: BackupTrackedPreferences | null
+): string => {
+  const dataHash = computeStateContentHash(state);
+  if (!prefs) {
+    return `${dataHash}|p:none`;
+  }
+  const sortedGuideSections: Record<string, boolean> = {};
+  if (prefs.guideOpenSections && typeof prefs.guideOpenSections === 'object') {
+    for (const key of Object.keys(prefs.guideOpenSections).sort()) {
+      sortedGuideSections[key] = Boolean(prefs.guideOpenSections[key]);
+    }
+  }
+  const canonicalPrefs = JSON.stringify({
+    focusClass: prefs.focusClass ?? null,
+    guideOpenSections: sortedGuideSections,
+    isMobileWeekView: Boolean(prefs.isMobileWeekView),
+    remainingHoursYearId: prefs.remainingHoursYearId ?? null
+  });
+  let h = 0x811c9dc5;
+  for (let i = 0; i < canonicalPrefs.length; i++) {
+    h ^= canonicalPrefs.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${dataHash}|p:${(h >>> 0).toString(16).padStart(8, '0')}:${canonicalPrefs.length}`;
+};
+
+export const getLastBackedUpStateHash = (): string | null => {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(LAST_BACKED_UP_HASH_STORAGE_KEY);
+    return raw && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+};
+
+export const saveLastBackedUpStateHash = (hash: string): boolean => {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    localStorage.setItem(LAST_BACKED_UP_HASH_STORAGE_KEY, hash);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 export interface LocalFolderBackupFile {
   name: string;
@@ -35,6 +97,8 @@ export interface QuickBackupResult {
   size?: number;
   savedAtIso?: string;
   savedAtFormatted?: string;
+  integrityChecksum?: string;
+  verified?: boolean;
   message: string;
 }
 
@@ -796,6 +860,57 @@ const validateSerializedBackup = (jsonString: string): void => {
   }
 };
 
+const verifyWrittenBackupFile = async (
+  fileHandle: FileSystemFileHandle,
+  expectedChecksum: string
+): Promise<{ size: number; name: string }> => {
+  const writtenFile = await fileHandle.getFile();
+  if (!writtenFile || writtenFile.size === 0) {
+    throw new Error('Verifica post-scrittura fallita: il file salvato su disco risulta vuoto.');
+  }
+  const readBackText = await writtenFile.text();
+  if (!readBackText || readBackText.trim().length < 50) {
+    throw new Error('Verifica post-scrittura fallita: contenuto del file di backup incompleto.');
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(readBackText);
+  } catch {
+    throw new Error('Verifica post-scrittura fallita: il file scritto non contiene JSON valido.');
+  }
+  if (!parsed || !Array.isArray(parsed.schedule) || !Array.isArray(parsed.schoolYears)) {
+    throw new Error('Verifica post-scrittura fallita: struttura del backup scritto non valida.');
+  }
+  if (expectedChecksum && parsed.integrityChecksum !== expectedChecksum) {
+    throw new Error('Verifica post-scrittura fallita: impronta di integrità non corrispondente.');
+  }
+  return {
+    size: writtenFile.size,
+    name: writtenFile.name
+  };
+};
+
+const writeBlobAndVerify = async (
+  fileHandle: FileSystemFileHandle,
+  blob: Blob,
+  expectedChecksum: string
+): Promise<{ size: number; name: string }> => {
+  // @ts-ignore
+  const writable = await fileHandle.createWritable();
+  try {
+    await writable.write(blob);
+    await writable.close();
+  } catch (writeErr) {
+    try {
+      await writable.abort?.();
+    } catch {
+      // ignore abort cleanup failure
+    }
+    throw writeErr;
+  }
+  return verifyWrittenBackupFile(fileHandle, expectedChecksum);
+};
+
 /**
  * Esporta una copia trasferibile del backup come file scaricabile/salvabile (.json)
  * per il trasferimento manuale verso un altro computer o dispositivo.
@@ -819,22 +934,14 @@ export const exportTransferableBackupFile = async (rawBackupData: any): Promise<
           accept: { 'application/json': ['.json'] }
         }]
       });
-      // @ts-ignore
-      const writable = await fileHandle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-
-      const writtenFile = await fileHandle.getFile();
-      if (writtenFile.size === 0) {
-        throw new Error('Verifica di scrittura fallita: il file salvato risulta vuoto.');
-      }
+      const verifiedFile = await writeBlobAndVerify(fileHandle, blob, versioned.integrityChecksum);
 
       recordLastBackupSuccess();
       return {
         success: true,
-        fileName: writtenFile.name || fileName,
+        fileName: verifiedFile.name || fileName,
         targetDescription: 'File esportato sul disco',
-        size: writtenFile.size,
+        size: verifiedFile.size,
         method: 'save_picker',
         verifiedTime,
         integrityChecksum: versioned.integrityChecksum,
@@ -925,23 +1032,14 @@ export const exportBackupToDevice = async (
         const isPermGranted = await ensureDirectoryPermission(dirHandle, 'readwrite');
         if (isPermGranted) {
           const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
-          // @ts-ignore
-          const writable = await fileHandle.createWritable();
-          await writable.write(blob);
-          await writable.close();
-
-          // Verifica attiva post-scrittura
-          const writtenFile = await fileHandle.getFile();
-          if (writtenFile.size === 0) {
-            throw new Error('Verifica di scrittura fallita: il file creato risulta vuoto.');
-          }
+          const verifiedFile = await writeBlobAndVerify(fileHandle, blob, versioned.integrityChecksum);
 
           recordLastBackupSuccess();
           return {
             success: true,
             fileName,
             targetDescription: `Cartella locale ${dirHandle.name}`,
-            size: writtenFile.size,
+            size: verifiedFile.size,
             method: 'directory',
             verifiedTime,
             integrityChecksum: versioned.integrityChecksum,
@@ -982,7 +1080,7 @@ const triggerClassicDownload = (blob: Blob, fileName: string): void => {
  */
 export const saveQuickBackupToLocalFolder = async (
   rawBackupData: any,
-  options?: { forcePickFolder?: boolean }
+  options?: { forcePickFolder?: boolean; directoryHandleOverride?: FileSystemDirectoryHandle }
 ): Promise<QuickBackupResult> => {
   const now = new Date();
   const fileName = generateUniqueBackupFileName(now);
@@ -991,8 +1089,10 @@ export const saveQuickBackupToLocalFolder = async (
 
   let jsonString: string;
   let blob: Blob;
+  let expectedChecksum = '';
   try {
     const versioned = await prepareVersionedBackupPayload(rawBackupData);
+    expectedChecksum = versioned.integrityChecksum;
     jsonString = JSON.stringify(versioned, null, 2);
     validateSerializedBackup(jsonString);
     blob = new Blob([jsonString], { type: 'application/json' });
@@ -1000,12 +1100,13 @@ export const saveQuickBackupToLocalFolder = async (
     return {
       status: 'error',
       fileName,
+      verified: false,
       message: `Impossibile preparare il backup: ${err?.message || String(err)}`
     };
   }
 
   // Fallback per browser che non supportano File System Access API (es. Firefox / Safari)
-  if (!isFileSystemAccessSupported()) {
+  if (!options?.directoryHandleOverride && !isFileSystemAccessSupported()) {
     try {
       triggerClassicDownload(blob, fileName);
       recordLastBackupSuccess(savedAtIso);
@@ -1015,20 +1116,25 @@ export const saveQuickBackupToLocalFolder = async (
         size: blob.size,
         savedAtIso,
         savedAtFormatted,
+        integrityChecksum: expectedChecksum,
+        verified: true,
         message: `Backup scaricato (${fileName}) — ${savedAtFormatted}. In questo browser dovrai scegliere la cartella manualmente ogni volta.`
       };
     } catch (err: any) {
       return {
         status: 'error',
         fileName,
+        verified: false,
         message: `Errore durante il download del backup: ${err?.message || String(err)}`
       };
     }
   }
 
-  let dirHandle: FileSystemDirectoryHandle | null = options?.forcePickFolder
-    ? null
-    : await getSavedDirectoryHandle();
+  let dirHandle: FileSystemDirectoryHandle | null = options?.directoryHandleOverride
+    ? options.directoryHandleOverride
+    : options?.forcePickFolder
+      ? null
+      : await getSavedDirectoryHandle();
 
   // Prima volta (o nuova selezione richiesta): apre il selettore di cartella del sistema
   if (!dirHandle) {
@@ -1046,12 +1152,14 @@ export const saveQuickBackupToLocalFolder = async (
         return {
           status: 'cancelled',
           fileName,
+          verified: false,
           message: 'Salvataggio backup annullato: nessuna cartella selezionata.'
         };
       }
       return {
         status: 'error',
         fileName,
+        verified: false,
         message: `Impossibile aprire il selettore cartella: ${err?.message || String(err)}`
       };
     }
@@ -1061,6 +1169,7 @@ export const saveQuickBackupToLocalFolder = async (
     return {
       status: 'cancelled',
       fileName,
+      verified: false,
       message: 'Nessuna cartella selezionata per il salvataggio.'
     };
   }
@@ -1075,32 +1184,26 @@ export const saveQuickBackupToLocalFolder = async (
       status: 'permission_revoked',
       fileName,
       folderName,
+      verified: false,
       message: `Permesso di scrittura non concesso per la cartella "${folderName}". Clicca nuovamente o scegli la cartella di backup.`
     };
   }
 
-  // Scrittura reale su disco locale
+  // Scrittura reale su disco locale con verifica attiva di rilettura e integrità SHA-256
   try {
     const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
-    // @ts-ignore
-    const writable = await fileHandle.createWritable();
-    await writable.write(blob);
-    await writable.close();
-
-    // Verifica attiva che il file scritto esista e non sia vuoto
-    const writtenFile = await fileHandle.getFile();
-    if (!writtenFile || writtenFile.size === 0) {
-      throw new Error('Verifica post-scrittura fallita: il file salvato su disco risulta vuoto.');
-    }
+    const verifiedFile = await writeBlobAndVerify(fileHandle, blob, expectedChecksum);
 
     recordLastBackupSuccess(savedAtIso);
     return {
       status: 'saved',
       fileName,
       folderName,
-      size: writtenFile.size,
+      size: verifiedFile.size,
       savedAtIso,
       savedAtFormatted,
+      integrityChecksum: expectedChecksum,
+      verified: true,
       message: `Backup salvato in ${folderName} — ${savedAtFormatted}`
     };
   } catch (err: any) {
@@ -1111,6 +1214,7 @@ export const saveQuickBackupToLocalFolder = async (
         status: 'folder_unavailable',
         fileName,
         folderName,
+        verified: false,
         message: `La cartella "${folderName}" non è più presente sul disco (${err?.message || errName}). Scegli di nuovo la cartella di backup.`
       };
     }
@@ -1123,6 +1227,7 @@ export const saveQuickBackupToLocalFolder = async (
         status: 'permission_revoked',
         fileName,
         folderName,
+        verified: false,
         message: `Permesso negato o revocato per la cartella "${folderName}" (${err?.message || errName}). Riconferma o scegli di nuovo la cartella.`
       };
     }
@@ -1130,6 +1235,7 @@ export const saveQuickBackupToLocalFolder = async (
       status: 'error',
       fileName,
       folderName,
+      verified: false,
       message: `Errore durante il salvataggio del backup: ${err?.message || String(err)}`
     };
   }

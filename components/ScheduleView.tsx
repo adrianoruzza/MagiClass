@@ -336,10 +336,10 @@ const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   const floppyTooltip =
     persistenceStatus?.phase === 'error'
-      ? 'Salva backup — Modifiche non salvate nel database locale (errore di salvataggio)'
+      ? 'Salva backup — Errore nel salvataggio locale (clicca per salvare un backup completo)'
       : hasUnsavedChanges
-        ? 'Salva backup — Modifiche non ancora salvate nel database locale'
-        : 'Salva backup — Tutti i dati sono salvati nel database locale';
+        ? 'Salva backup — Modifiche non ancora salvate nel backup (clicca per salvare)'
+        : 'Salva backup — Nessuna nuova modifica dall\'ultimo backup (clicca per creare un nuovo backup)';
 
   const hoursArray = useMemo(() => Array.from({ length: maxHours }, (_, i) => i + 1), [maxHours]);
 

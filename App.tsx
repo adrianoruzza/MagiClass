@@ -62,6 +62,10 @@ import {
   isLikelyDefaultEmptyState
 } from './utils/localDatabase';
 import {
+  BackupTrackedPreferences,
+  computeBackupTrackedHash,
+  getLastBackedUpStateHash,
+  saveLastBackedUpStateHash,
   saveQuickBackupToLocalFolder,
   getSavedBackupDirectoryStatus,
   findLatestValidBackupInSavedDirectory,
@@ -1346,14 +1350,56 @@ const App: React.FC = () => {
     })
   );
 
+  const [lastBackedUpHash, setLastBackedUpHash] = useState<string | null>(() => getLastBackedUpStateHash());
+  const [trackedPrefsVersion, setTrackedPrefsVersion] = useState<number>(0);
+  const pendingBackupModalExportHashRef = useRef<string | null>(null);
+
+  const getCurrentBackupTrackedPrefs = useCallback((): BackupTrackedPreferences => ({
+    focusClass,
+    isMobileWeekView: liveMobileWeekViewRef.current,
+    remainingHoursYearId: liveRemainingHoursYearIdRef.current,
+    guideOpenSections: { ...liveGuideOpenSectionsRef.current }
+  }), [focusClass]);
+
+  const markStateAsBackedUp = useCallback((backedUpHash: string) => {
+    saveLastBackedUpStateHash(backedUpHash);
+    setLastBackedUpHash(backedUpHash);
+  }, []);
+
+  const currentTrackedBackupHash = useMemo(() => {
+    const liveState = buildCurrentLocalAppState();
+    return computeBackupTrackedHash(liveState, {
+      focusClass,
+      isMobileWeekView: liveMobileWeekViewRef.current,
+      remainingHoursYearId: liveRemainingHoursYearIdRef.current,
+      guideOpenSections: { ...liveGuideOpenSectionsRef.current }
+    });
+  }, [buildCurrentLocalAppState, focusClass, trackedPrefsVersion]);
+
+  // Al primo avvio senza hash di backup memorizzato, imposta la baseline sullo stato
+  // idratato iniziale così all'apertura senza modifiche l'icona del floppy è grigio chiaro.
+  useEffect(() => {
+    if (!isInitialDbHydrated || schoolYears.length === 0) return;
+    if (lastBackedUpHash === null) {
+      markStateAsBackedUp(currentTrackedBackupHash);
+    }
+  }, [isInitialDbHydrated, schoolYears.length, lastBackedUpHash, currentTrackedBackupHash, markStateAsBackedUp]);
+
+  const hasPendingBackupChanges = Boolean(
+    isInitialDbHydrated &&
+    lastBackedUpHash !== null &&
+    currentTrackedBackupHash !== lastBackedUpHash
+  );
+
   const hasUnsavedChanges = useMemo(
     () =>
+      hasPendingBackupChanges ||
       hasUnsavedLocalChanges(persistenceStatus, {
         hasUnsavedDraft: hasUnsavedDraftEdits,
         hasPendingPreferences: uiPrefsPersistence.pending,
         hasPreferencesError: uiPrefsPersistence.error
       }),
-    [persistenceStatus, hasUnsavedDraftEdits, uiPrefsPersistence]
+    [hasPendingBackupChanges, persistenceStatus, hasUnsavedDraftEdits, uiPrefsPersistence]
   );
 
   const currentActiveScreen: ActiveModalScreen = useMemo(() => {
@@ -1493,6 +1539,7 @@ const App: React.FC = () => {
     setRestoredGuideOpenSections({ ...s.guideOpenSections });
     setRestoredGuideSearchQuery(s.guideSearchQuery);
     setRestoredScrollPositions({ ...s.scrollPositions });
+    setTrackedPrefsVersion((v) => v + 1);
     setSessionRestoreRevision((prev) => prev + 1);
     return s;
   };
@@ -1543,8 +1590,12 @@ const App: React.FC = () => {
   }, []);
 
   const handleScheduleUiViewChange = useCallback((view: { isMobileWeekView: boolean; activeMobileTab: number }) => {
+    const mobileViewChanged = liveMobileWeekViewRef.current !== view.isMobileWeekView;
     liveMobileWeekViewRef.current = view.isMobileWeekView;
     liveActiveMobileTabRef.current = view.activeMobileTab;
+    if (mobileViewChanged) {
+      setTrackedPrefsVersion((v) => v + 1);
+    }
     scheduleCurrentSessionSave();
   }, [scheduleCurrentSessionSave]);
 
@@ -1560,14 +1611,24 @@ const App: React.FC = () => {
   }, [scheduleCurrentSessionSave]);
 
   const handleGuideStateChange = useCallback((guideState: { openSections: Record<string, boolean>; searchQuery: string }) => {
+    const prevSectionsJson = JSON.stringify(liveGuideOpenSectionsRef.current);
+    const nextSectionsJson = JSON.stringify(guideState.openSections);
     liveGuideOpenSectionsRef.current = { ...guideState.openSections };
     liveGuideSearchQueryRef.current = guideState.searchQuery;
+    if (prevSectionsJson !== nextSectionsJson) {
+      setTrackedPrefsVersion((v) => v + 1);
+    }
     scheduleCurrentSessionSave();
   }, [scheduleCurrentSessionSave]);
 
   const handleRemainingHoursYearChange = useCallback((yearId: string) => {
-    liveRemainingHoursYearIdRef.current = yearId || null;
-    setRestoredRemainingHoursYearId(yearId || null);
+    const normalized = yearId || null;
+    const changed = liveRemainingHoursYearIdRef.current !== normalized;
+    liveRemainingHoursYearIdRef.current = normalized;
+    setRestoredRemainingHoursYearId(normalized);
+    if (changed) {
+      setTrackedPrefsVersion((v) => v + 1);
+    }
     scheduleCurrentSessionSave();
   }, [scheduleCurrentSessionSave]);
 
@@ -3046,15 +3107,28 @@ const App: React.FC = () => {
   }, [schoolYears, schoolStartDate, schoolEndDate, semesterSplitDate, isSixDayWeek, schoolClosures, activeSchoolYear, schedule, lessonNotes, specialDays, provisionalPeriods, timeSlots, recesses, activeSubjects, activeClasses, durations, maxHours, taskTemplates, linkedSubjectGroups, currentDate]);
 
   // Payload completo di TUTTI i dati, anni scolastici, impostazioni e stato attuale (per il tasto Floppy)
-  const getCompleteAppBackupPayload = useCallback(() => {
-    const effectiveYears: SchoolYear[] = schoolYears.length > 0 ? schoolYears : [{
+  const getCompleteAppBackupPayload = useCallback((sourceState?: LocalAppState) => {
+    const state = sourceState || buildCurrentLocalAppStateRef.current();
+    const parseIsoToDate = (isoOrDate: string | Date, fallback: Date): Date => {
+      if (isoOrDate instanceof Date && !isNaN(isoOrDate.getTime())) return isoOrDate;
+      const d = new Date(isoOrDate);
+      return isNaN(d.getTime()) ? fallback : d;
+    };
+
+    const startDateObj = parseIsoToDate(state.schoolStartDate, schoolStartDate);
+    const endDateObj = parseIsoToDate(state.schoolEndDate, schoolEndDate);
+    const splitDateObj = parseIsoToDate(state.semesterSplitDate, semesterSplitDate);
+    const stateSchoolYears = state.schoolYears || [];
+    const stateClosures = state.schoolClosures || [];
+
+    const effectiveYears: SchoolYear[] = stateSchoolYears.length > 0 ? stateSchoolYears : [{
       id: crypto.randomUUID(),
-      label: `${schoolStartDate.getFullYear()}/${schoolStartDate.getFullYear() + 1}`,
-      startDate: getLocalDateStr(schoolStartDate),
-      endDate: getLocalDateStr(schoolEndDate),
-      splitDate: getLocalDateStr(semesterSplitDate),
-      isSixDayWeek,
-      closures: schoolClosures
+      label: `${startDateObj.getFullYear()}/${startDateObj.getFullYear() + 1}`,
+      startDate: getLocalDateStr(startDateObj),
+      endDate: getLocalDateStr(endDateObj),
+      splitDate: getLocalDateStr(splitDateObj),
+      isSixDayWeek: Boolean(state.isSixDayWeek),
+      closures: stateClosures
     }];
 
     const currentDateStr = getLocalDateStr(currentDate);
@@ -3062,9 +3136,9 @@ const App: React.FC = () => {
       || activeSchoolYear
       || effectiveYears[0];
 
-    const exportedTimeSlots: Record<number, string> = JSON.parse(JSON.stringify(timeSlots || {}));
-    const exportedDurations: Record<number, number> = JSON.parse(JSON.stringify(durations || {}));
-    const exportedRecesses: Recess[] = JSON.parse(JSON.stringify(recesses || []));
+    const exportedTimeSlots: Record<number, string> = JSON.parse(JSON.stringify(state.timeSlots || {}));
+    const exportedDurations: Record<number, number> = JSON.parse(JSON.stringify(state.durations || {}));
+    const exportedRecesses: Recess[] = JSON.parse(JSON.stringify(state.recesses || []));
 
     const normalizedYears: SchoolYear[] = effectiveYears.map(y =>
       y.id === activeYear.id
@@ -3073,12 +3147,12 @@ const App: React.FC = () => {
             timeSlots: exportedTimeSlots,
             durations: exportedDurations,
             recesses: exportedRecesses,
-            maxHours
+            maxHours: state.maxHours
           }
         : y
     );
 
-    let allTaskTemplates = taskTemplates;
+    let allTaskTemplates = state.taskTemplates;
     if (!allTaskTemplates || allTaskTemplates.length === 0) {
       try {
         const rawSaved = localStorage.getItem('techdraw_task_templates');
@@ -3096,39 +3170,44 @@ const App: React.FC = () => {
       exportedAt: localIso,
       createdAt: localIso,
       appVersion: APP_VERSION,
-      schedule: JSON.parse(JSON.stringify(schedule || [])),
-      lessonNotes: JSON.parse(JSON.stringify(lessonNotes || [])),
-      specialDays: JSON.parse(JSON.stringify(specialDays || [])),
-      schoolClosures: JSON.parse(JSON.stringify(schoolClosures || [])),
+      schedule: JSON.parse(JSON.stringify(state.schedule || [])),
+      lessonNotes: JSON.parse(JSON.stringify(state.lessonNotes || [])),
+      specialDays: JSON.parse(JSON.stringify(state.specialDays || [])),
+      schoolClosures: JSON.parse(JSON.stringify(stateClosures)),
       timeSlots: exportedTimeSlots,
       recesses: exportedRecesses,
-      subjects: JSON.parse(JSON.stringify(subjects || [])),
-      classes: JSON.parse(JSON.stringify(classes || [])),
-      schoolStartDate: schoolStartDate.toISOString(),
-      schoolEndDate: schoolEndDate.toISOString(),
-      semesterSplitDate: semesterSplitDate.toISOString(),
-      isSixDayWeek,
+      subjects: JSON.parse(JSON.stringify(state.subjects || [])),
+      classes: JSON.parse(JSON.stringify(state.classes || [])),
+      schoolStartDate: startDateObj.toISOString(),
+      schoolEndDate: endDateObj.toISOString(),
+      semesterSplitDate: splitDateObj.toISOString(),
+      isSixDayWeek: Boolean(state.isSixDayWeek),
       durations: exportedDurations,
-      maxHours,
-      timeSettingsUpdatedAt: localStorage.getItem('magiclass_time_settings_updated_at') || undefined,
+      maxHours: state.maxHours,
+      timeSettingsUpdatedAt: state.timeSettingsUpdatedAt || localStorage.getItem('magiclass_time_settings_updated_at') || undefined,
       taskTemplates: JSON.parse(JSON.stringify(allTaskTemplates || [])),
       schoolYears: JSON.parse(JSON.stringify(normalizedYears)),
-      provisionalPeriods: JSON.parse(JSON.stringify(provisionalPeriods || [])),
-      linkedSubjectGroups: JSON.parse(JSON.stringify(linkedSubjectGroups || []))
+      provisionalPeriods: JSON.parse(JSON.stringify(state.provisionalPeriods || [])),
+      linkedSubjectGroups: JSON.parse(JSON.stringify(state.linkedSubjectGroups || []))
     };
-  }, [schoolYears, schoolStartDate, schoolEndDate, semesterSplitDate, isSixDayWeek, schoolClosures, activeSchoolYear, currentDate, timeSlots, durations, recesses, maxHours, taskTemplates, schedule, lessonNotes, specialDays, subjects, classes, provisionalPeriods, linkedSubjectGroups]);
+  }, [schoolStartDate, schoolEndDate, semesterSplitDate, activeSchoolYear, currentDate]);
 
   const handleQuickBackup = useCallback(async (forcePickFolder: boolean = false) => {
     if (isQuickBackupSaving) return;
     setIsQuickBackupSaving(true);
     try {
-      const payload = getCompleteAppBackupPayload();
+      const liveState = buildCurrentLocalAppStateRef.current();
+      const livePrefs = getCurrentBackupTrackedPrefs();
+      const snapshotHashAtStart = computeBackupTrackedHash(liveState, livePrefs);
+      const payload = getCompleteAppBackupPayload(liveState);
       const result = await saveQuickBackupToLocalFolder(payload, { forcePickFolder });
 
-      if (result.status === 'saved') {
+      if (result.status === 'saved' && result.verified) {
+        markStateAsBackedUp(snapshotHashAtStart);
         if (result.savedAtIso) setLastBackupTime(result.savedAtIso);
         showToast(result.message, 'success', { durationMs: 5000 });
-      } else if (result.status === 'fallback_download') {
+      } else if (result.status === 'fallback_download' && result.verified) {
+        markStateAsBackedUp(snapshotHashAtStart);
         if (result.savedAtIso) setLastBackupTime(result.savedAtIso);
         showToast(result.message, 'warning', { durationMs: 7500 });
       } else if (result.status === 'permission_revoked' || result.status === 'folder_unavailable') {
@@ -3150,7 +3229,7 @@ const App: React.FC = () => {
     } finally {
       setIsQuickBackupSaving(false);
     }
-  }, [isQuickBackupSaving, getCompleteAppBackupPayload, showToast]);
+  }, [isQuickBackupSaving, getCurrentBackupTrackedPrefs, getCompleteAppBackupPayload, markStateAsBackedUp, showToast]);
 
   const handleSelectiveRestore = async (
     backupJson: any, 
@@ -3254,6 +3333,7 @@ const App: React.FC = () => {
       safeSetLocalStorage('magiclass_last_backup_source', 'restore');
       safeSetLocalStorage('magiclass_last_restored_backup_time', finalBackupTimestamp);
       setLastBackupTime(finalBackupTimestamp);
+      markStateAsBackedUp(computeBackupTrackedHash(fullRestoredState, getCurrentBackupTrackedPrefs()));
       setPendingBackupFolderRecovery(null);
 
       return result;
@@ -3345,6 +3425,12 @@ const App: React.FC = () => {
       safeSetLocalStorage('magiclass_last_restored_backup_time', extractedTimestamp);
       safeSetLocalStorage('magiclass_last_auto_recovered_backup_sig', backupSignature);
       setLastBackupTime(extractedTimestamp);
+      if (
+        candidateRecovery.stats.preservedLocalNotesCount === 0 &&
+        candidateRecovery.stats.preservedLocalTemplatesCount === 0
+      ) {
+        markStateAsBackedUp(computeBackupTrackedHash(recoveredState, getCurrentBackupTrackedPrefs()));
+      }
       setPendingBackupFolderRecovery(null);
 
       const preservedParts: string[] = [];
@@ -3380,7 +3466,7 @@ const App: React.FC = () => {
       showToastRef.current(errMsg, 'error', { durationMs: 8500 });
       return { ok: false, fileName, folderName, message: errMsg };
     }
-  }, [getAuthState, applyLocalAppStateToReact, currentDate, persistStateAndTrack]);
+  }, [getAuthState, applyLocalAppStateToReact, currentDate, persistStateAndTrack, markStateAsBackedUp, getCurrentBackupTrackedPrefs]);
 
   const handleRecoverLatestFromConfiguredFolder = useCallback(async (opts?: {
     silentIfAlreadyUpToDate?: boolean;
@@ -4012,11 +4098,24 @@ const App: React.FC = () => {
           })
         }
         onRollbackToSnapshot={handleRollbackToSnapshot}
-        getBackupPayload={getFullBackupPayload}
+        getBackupPayload={() => {
+          const liveState = buildCurrentLocalAppStateRef.current();
+          pendingBackupModalExportHashRef.current = computeBackupTrackedHash(
+            liveState,
+            getCurrentBackupTrackedPrefs()
+          );
+          return getFullBackupPayload();
+        }}
         schoolYears={schoolYears}
         currentDate={currentDate}
         onNavigateToDate={(targetDate) => setCurrentDate(targetDate)}
-        onBackupSuccess={setLastBackupTime}
+        onBackupSuccess={(timestamp) => {
+          setLastBackupTime(timestamp);
+          if (pendingBackupModalExportHashRef.current) {
+            markStateAsBackedUp(pendingBackupModalExportHashRef.current);
+            pendingBackupModalExportHashRef.current = null;
+          }
+        }}
       />
       <GuideModal
         isOpen={isGuideModalOpen}
